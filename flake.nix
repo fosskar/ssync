@@ -3,18 +3,14 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    treefmt-nix.url = "github:numtide/treefmt-nix";
-    treefmt-nix.inputs.nixpkgs.follows = "nixpkgs";
     nixbot.url = "github:Mic92/nixbot";
     nixbot.inputs.nixpkgs.follows = "nixpkgs";
-    nixbot.inputs.treefmt-nix.follows = "treefmt-nix";
   };
 
   outputs =
     {
       self,
       nixpkgs,
-      treefmt-nix,
       nixbot,
       ...
     }:
@@ -25,9 +21,7 @@
       ];
       forEachSystem = nixpkgs.lib.genAttrs systems;
       pkgsForEach = nixpkgs.legacyPackages;
-      treefmtEval = forEachSystem (
-        system: treefmt-nix.lib.evalModule pkgsForEach.${system} ./nix/treefmt.nix
-      );
+      treefmt = forEachSystem (system: pkgsForEach.${system}.treefmt.withConfig ./nix/treefmt.nix);
     in
     rec {
       packages = forEachSystem (system: {
@@ -43,7 +37,7 @@
       # clan resolves external services via the `clan.modules.<name>` output.
       clan.modules.ssync = import ./nix/clan-service.nix { inherit self; };
 
-      formatter = forEachSystem (system: treefmtEval.${system}.config.build.wrapper);
+      formatter = treefmt;
 
       # nixbot scheduled effects (flake input updates via nixfiles' updater)
       herculesCI = import ./nix/effects.nix {
@@ -56,7 +50,7 @@
         import ./nix/checks.nix {
           inherit self system;
           pkgs = pkgsForEach.${system};
-          treefmtEval = treefmtEval.${system};
+          treefmt = treefmt.${system};
         }
       );
 

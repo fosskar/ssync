@@ -2,14 +2,14 @@
   pkgs,
   self,
   system,
-  treefmtEval,
+  treefmt,
 }:
 {
   # `nix build .#default` (buildRustPackage) already runs the test suite in its
   # checkPhase, so building it is the test check too.
   package = self.packages.${system}.default;
   devshell = self.devShells.${system}.default;
-  formatting = treefmtEval.config.build.check self;
+  formatting = treefmt.check self;
   module-contract = import ./module-contract-test.nix { inherit pkgs self; };
 
   # close-to-real end-to-end: two NixOS VMs syncing a session over a virtual LAN.
