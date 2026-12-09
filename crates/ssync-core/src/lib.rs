@@ -153,6 +153,11 @@ impl Engine {
     }
 
     /// Shut down the underlying node (flushes the blob store).
+    /// Re-initiate sync with all known peers (what the daemon's resync tick drives).
+    pub async fn resync(&self) -> Result<()> {
+        self.node.resync().await
+    }
+
     pub async fn shutdown(self) -> Result<()> {
         self.node.shutdown().await
     }
@@ -640,7 +645,7 @@ mod tests {
         node.create_namespace().await.unwrap();
         let mut engine = Engine::new(
             PiAdapter::new("pi", &sessions_root),
-            AgeIdentity::generate().await.unwrap(),
+            AgeIdentity::generate(),
             node,
         );
 
@@ -675,8 +680,8 @@ mod tests {
         let node = Node::spawn(&base.join("data"), SecretKey::generate())
             .await
             .unwrap();
-        let identity = AgeIdentity::generate().await.unwrap();
-        let ciphertext = identity.encrypt(b"session").await.unwrap();
+        let identity = AgeIdentity::generate();
+        let ciphertext = identity.encrypt(b"session").unwrap();
         let hash = node.add_blob(ciphertext).await.unwrap();
         let mut engine = Engine::new(PiAdapter::new("pi", &sessions_root), identity, node);
         let key = "pi/--project--/session.jsonl";
@@ -719,14 +724,14 @@ mod tests {
             .await
             .unwrap();
         // a peer whose recipient we are not: its ciphertext never decrypts here
-        let stranger = AgeIdentity::generate().await.unwrap();
+        let stranger = AgeIdentity::generate();
         let hash = node
-            .add_blob(stranger.encrypt(b"foreign session").await.unwrap())
+            .add_blob(stranger.encrypt(b"foreign session").unwrap())
             .await
             .unwrap();
         let engine = Engine::new(
             PiAdapter::new("pi", base.join("sessions")),
-            AgeIdentity::generate().await.unwrap(),
+            AgeIdentity::generate(),
             node,
         );
 
@@ -761,16 +766,16 @@ mod tests {
             .unwrap();
         node.create_namespace().await.unwrap();
         // a peer's session encrypted without us: never ours to materialise or re-publish
-        let stranger = AgeIdentity::generate().await.unwrap();
+        let stranger = AgeIdentity::generate();
         node.publish(
             "pi/--home-simon-Projects-demo--/2026-05-23T06-55-21-771Z_019e539d-f6ab-71ac-be20-d3ae2b23ea4b.jsonl".to_string(),
-            stranger.encrypt(b"foreign").await.unwrap(),
+            stranger.encrypt(b"foreign").unwrap(),
         )
         .await
         .unwrap();
         let mut engine = Engine::new(
             PiAdapter::new("pi", &sessions_root),
-            AgeIdentity::generate().await.unwrap(),
+            AgeIdentity::generate(),
             node,
         );
 
@@ -797,10 +802,10 @@ mod tests {
             .unwrap();
         let engine = Engine::new(
             PiAdapter::new("pi", base.join("sessions")),
-            AgeIdentity::generate().await.unwrap(),
+            AgeIdentity::generate(),
             node,
         );
-        let v1 = engine.identity.encrypt(b"h\na\n").await.unwrap();
+        let v1 = engine.identity.encrypt(b"h\na\n").unwrap();
         let h1 = engine.node.add_blob(v1).await.unwrap();
         let missing = Hash::new(b"never-added");
 
@@ -831,17 +836,17 @@ mod tests {
             .unwrap();
         let engine = Engine::new(
             PiAdapter::new("pi", base.join("sessions")),
-            AgeIdentity::generate().await.unwrap(),
+            AgeIdentity::generate(),
             node,
         );
         let h1 = engine
             .node
-            .add_blob(engine.identity.encrypt(b"h\na\n").await.unwrap())
+            .add_blob(engine.identity.encrypt(b"h\na\n").unwrap())
             .await
             .unwrap();
         let h2 = engine
             .node
-            .add_blob(engine.identity.encrypt(b"h\nb\n").await.unwrap())
+            .add_blob(engine.identity.encrypt(b"h\nb\n").unwrap())
             .await
             .unwrap();
 
@@ -855,7 +860,7 @@ mod tests {
         // once the union is the winner, the same key settles
         let hu = engine
             .node
-            .add_blob(engine.identity.encrypt(&union).await.unwrap())
+            .add_blob(engine.identity.encrypt(&union).unwrap())
             .await
             .unwrap();
         assert_eq!(
@@ -879,7 +884,7 @@ mod tests {
             .unwrap();
         let engine = Engine::new(
             PiAdapter::new("pi", base.join("sessions")),
-            AgeIdentity::generate().await.unwrap(),
+            AgeIdentity::generate(),
             node,
         );
         let report = engine.status_report().await.unwrap();
@@ -913,7 +918,7 @@ mod tests {
         node.create_namespace().await.unwrap();
         let mut engine = Engine::new(
             PiAdapter::new("pi", &sessions_root),
-            AgeIdentity::generate().await.unwrap(),
+            AgeIdentity::generate(),
             node,
         );
         assert!(engine.tick_once().await, "tick must import");
@@ -948,7 +953,7 @@ mod tests {
             .unwrap();
         let engine = Engine::new(
             PiAdapter::new("pi", base.join("unreadable-sessions")),
-            AgeIdentity::generate().await.unwrap(),
+            AgeIdentity::generate(),
             node,
         );
 
@@ -971,7 +976,7 @@ mod tests {
         node.create_namespace().await.unwrap();
         let mut engine = Engine::new(
             PiAdapter::new("pi", base.join("sessions")),
-            AgeIdentity::generate().await.unwrap(),
+            AgeIdentity::generate(),
             node,
         );
         let state_path = base.join("missing-dir/state.toml");
@@ -1022,7 +1027,7 @@ mod tests {
                 Box::new(PiAdapter::new("pi", &pi_root)),
                 Box::new(PiAdapter::new("omp", &omp_root)),
             ],
-            AgeIdentity::generate().await.unwrap(),
+            AgeIdentity::generate(),
             node,
         );
         (engine, project, format!("pi/--p--/{name}"))

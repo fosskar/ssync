@@ -361,7 +361,7 @@ fn cmd_cleanup(
 async fn cmd_init(config_path: &Path) -> Result<()> {
     let config = load_or_bootstrap_config(config_path)?;
     let already_had_identity = config.age_identity_path.exists();
-    let id = load_or_generate_identity(&config).await?;
+    let id = load_or_generate_identity(&config)?;
     println!("age recipient: {}", id.recipient_string());
     if !already_had_identity {
         println!(
@@ -393,7 +393,7 @@ async fn cmd_daemon(config_path: &Path) -> Result<()> {
     // own key; otherwise the key is shared and a second standalone machine
     // must be given this same key (clan.vars handles either mode).
     if !config.age_identity_path.exists() {
-        let id = AgeIdentity::generate().await?;
+        let id = AgeIdentity::generate();
         write_secret(&config.age_identity_path, id.to_secret_string())?;
         if config.cluster_path.is_none() {
             if config.recipients.is_empty() {
@@ -421,7 +421,7 @@ async fn cmd_daemon(config_path: &Path) -> Result<()> {
         ),
         None => None,
     };
-    let mut identity = load_identity(&config.age_identity_path).await?;
+    let mut identity = load_identity(&config.age_identity_path)?;
     match &cluster {
         Some(c) => identity.add_recipients(c.recipients()),
         None => {
@@ -614,10 +614,10 @@ fn read_secret_text(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).with_context(|| format!("reading secret {}", path.display()))
 }
 
-async fn load_identity(path: &Path) -> Result<AgeIdentity> {
+fn load_identity(path: &Path) -> Result<AgeIdentity> {
     let text =
         read_secret_text(path).with_context(|| format!("age identity {}", path.display()))?;
-    AgeIdentity::from_secret_string(text.trim()).await
+    AgeIdentity::from_secret_string(text.trim())
 }
 
 /// Load the config if present, else write built-in defaults.
@@ -633,11 +633,11 @@ fn load_or_bootstrap_config(config_path: &Path) -> Result<Config> {
 }
 
 /// Load the shared age identity, generating and persisting one on first run.
-async fn load_or_generate_identity(config: &Config) -> Result<AgeIdentity> {
+fn load_or_generate_identity(config: &Config) -> Result<AgeIdentity> {
     if config.age_identity_path.exists() {
-        load_identity(&config.age_identity_path).await
+        load_identity(&config.age_identity_path)
     } else {
-        let id = AgeIdentity::generate().await?;
+        let id = AgeIdentity::generate();
         write_secret(&config.age_identity_path, id.to_secret_string())?;
         println!(
             "generated age identity {}",

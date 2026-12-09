@@ -6,10 +6,9 @@
   cargo,
   rustc,
   pkg-config,
-  age,
 }:
 # Plain toolchain shell (not the package derivation, whose build env leaks vars
-# like `version` into the shell). `age` is needed by ssync-crypto's tests.
+# like `version` into the shell).
 mkShell {
   packages = [
     cargo
@@ -18,6 +17,5 @@ mkShell {
     rustfmt
     rust-analyzer
     pkg-config
-    age
   ];
 }

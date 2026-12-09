@@ -2,15 +2,12 @@
 //! deployments (issue #26). Pure unit rendering + path/mode decisions, with thin
 //! `systemctl` wrappers around them.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
 
-use crate::systemd::{
-    self, Activation, RemoveSpec, UnitFile, UnitSet, ensure_unit_safe, hardening,
-};
+use crate::systemd::{self, Activation, RemoveSpec, UnitFile, UnitSet, hardening};
 
 /// Everything that varies between the user-mode and system-mode unit.
 pub struct ServiceSpec<'a> {
@@ -20,9 +17,6 @@ pub struct ServiceSpec<'a> {
     pub config_path: &'a Path,
     /// Dirs the sandbox may write: the agents' session dirs plus `data_dir`.
     pub read_write_paths: Vec<PathBuf>,
-    /// `PATH` for the daemon: the install-time dirs of `age`/`age-keygen`
-    /// plus the distro defaults (what the nix package's wrapper does).
-    pub path: String,
     /// `Some(name)` renders a system unit with `User=`; `None` a user unit.
     pub user: Option<&'a str>,
 }
@@ -61,7 +55,6 @@ pub fn render_unit(spec: &ServiceSpec<'_>) -> String {
          RestartSec=5\n\
          Environment=\"MALLOC_ARENA_MAX=2\"\n\
          Environment=\"XDG_RUNTIME_DIR=%t/ssync\"\n\
-         Environment=\"PATH={path}\"\n\
          RuntimeDirectory=ssync\n\
          ReadWritePaths={rw_paths}\n\
          {hardening}\
@@ -70,43 +63,11 @@ pub fn render_unit(spec: &ServiceSpec<'_>) -> String {
          WantedBy={wanted_by}\n",
         exec = spec.exec.display(),
         config = spec.config_path.display(),
-        path = spec.path,
         hardening = hardening(),
     )
 }
 
 const UNIT_NAME: &str = "ssync.service";
-
-/// The daemon's unit `PATH`: where `age`/`age-keygen` live *now* (the daemon
-/// shells out to them; a nix-profile or devshell install has them nowhere a
-/// unit's default PATH reaches) plus the distro defaults. Errors when age is
-/// missing — better one install-time failure than a crash-looping unit.
-/// Also returns the resolved binaries so a system-mode install can verify
-/// the service user may execute them.
-fn daemon_path(search_path: &str) -> Result<(String, Vec<PathBuf>)> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut bins: Vec<PathBuf> = Vec::new();
-    for bin in ["age", "age-keygen"] {
-        let dir = std::env::split_paths(search_path)
-            .find(|d| {
-                fs::metadata(d.join(bin))
-                    .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                    .unwrap_or(false)
-            })
-            .with_context(|| format!("{bin} not found on PATH (age >= 1.3 required)"))?;
-        bins.push(dir.join(bin));
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
-    }
-    let mut path = std::env::join_paths(dirs)
-        .context("age dir not usable in PATH")?
-        .into_string()
-        .map_err(|_| anyhow!("age dir is not valid unicode"))?;
-    path.push_str(":/usr/local/bin:/usr/bin:/bin");
-    Ok((path, bins))
-}
 
 pub fn cmd_service_install(
     config_path: &Path,
@@ -114,8 +75,6 @@ pub fn cmd_service_install(
     user: Option<String>,
 ) -> Result<()> {
     let installed = systemd::install(config_path, config_explicit, user, |config, context| {
-        let (path, age_bins) = daemon_path(&std::env::var("PATH").context("reading PATH")?)?;
-        ensure_unit_safe(&path, "unit PATH")?;
         let read_write_paths = config
             .agents
             .iter()
@@ -126,7 +85,6 @@ pub fn cmd_service_install(
             exec: context.exec,
             config_path: context.config_path,
             read_write_paths,
-            path,
             user: context.user,
         };
         let contents = render_unit(&spec);
@@ -136,7 +94,6 @@ pub fn cmd_service_install(
                 contents,
             }],
             write_paths: spec.read_write_paths,
-            required_executables: age_bins,
             activation: Activation::Restart(UNIT_NAME),
         })
     })?;
@@ -187,7 +144,6 @@ mod tests {
                 PathBuf::from("/home/alice/.pi/agent/sessions"),
                 PathBuf::from("/home/alice/.local/share/ssync"),
             ],
-            path: "/opt/agedir:/usr/local/bin:/usr/bin:/bin".into(),
             user,
         }
     }
@@ -202,7 +158,6 @@ mod tests {
         assert!(!unit.contains("\nUser="));
         // user managers have no network-online.target to pull in
         assert!(!unit.contains("Wants=network-online.target"));
-        assert!(unit.contains("Environment=\"PATH=/opt/agedir:/usr/local/bin:/usr/bin:/bin\""));
     }
 
     #[test]
@@ -279,10 +234,9 @@ mod tests {
     }
 
     #[test]
-    fn unit_carries_the_age_subprocess_environment() {
+    fn unit_carries_runtime_environment() {
         let unit = render_unit(&spec(None));
         for needle in [
-            // SecretFile needs a writable tmpfs under ProtectSystem=strict
             "RuntimeDirectory=ssync",
             "Environment=\"XDG_RUNTIME_DIR=%t/ssync\"",
             "Environment=\"MALLOC_ARENA_MAX=2\"",
@@ -315,37 +269,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("ssync-service-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn daemon_path_pins_the_age_dir_and_keeps_distro_defaults() {
-        use std::os::unix::fs::PermissionsExt;
-        let base = scratch("agedir");
-        for bin in ["age", "age-keygen"] {
-            let p = base.join(bin);
-            std::fs::write(&p, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let search = format!("/nonexistent:{}", base.display());
-        let (path, bins) = daemon_path(&search).unwrap();
-        assert_eq!(
-            path,
-            format!("{}:/usr/local/bin:/usr/bin:/bin", base.display())
-        );
-        assert_eq!(bins, vec![base.join("age"), base.join("age-keygen")]);
-        std::fs::remove_dir_all(&base).unwrap();
-    }
-
-    #[test]
-    fn daemon_path_fails_early_without_age() {
-        let err = daemon_path("/nonexistent").unwrap_err();
-        assert!(err.to_string().contains("age"), "{err}");
     }
 }

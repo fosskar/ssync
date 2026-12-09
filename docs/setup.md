@@ -22,15 +22,15 @@ leaderless: every machine runs the same daemon as an equal peer.
 
 ### From source (plain binary)
 
-No nix required: a plain Rust workspace. The daemon shells out to `age`/`age-keygen`
-≥ 1.3 (post-quantum support), which must be on `PATH` at runtime:
+No nix required: a plain Rust workspace with zero runtime binary dependencies
+(age encryption is built in):
 
 ```bash
 cargo build --release
 ./target/release/ssync --help
 ```
 
-With nix (flakes), the package wraps the `age` dependency for you:
+Or with nix (flakes):
 
 ```bash
 nix run github:fosskar/ssync -- --help      # try it
@@ -60,12 +60,10 @@ sandbox for exactly the session dirs and `data_dir`, creating them if missing):
   `--user <name>` (sessions, keys, and watched dirs are per-user, so the daemon
   runs as that user) and an explicit `--config` whose paths are absolute (`~/`
   would expand differently for root and the service user). Install verifies the
-  service user can actually reach the binary, config, `age`, and every write
+  service user can actually reach the binary, config, and every write
   path — a root-only location (`/root/.nix-profile`, a 0700 home) fails the
   install instead of crash-looping the unit.
 
-`age`/`age-keygen` are resolved at install time and pinned in the unit's
-`PATH`, so a key setup that works in your shell keeps working under systemd.
 Re-running install after a config or binary change rewrites the unit and
 restarts the daemon. `ssync service uninstall` stops and disables the unit,
 removes it, and reloads systemd.

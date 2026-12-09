@@ -232,7 +232,6 @@ pub fn cmd_enable(
                     },
                 ],
                 write_paths: spec.session_dirs,
-                required_executables: Vec::new(),
                 activation: Activation::EnableNow(TIMER_NAME),
             })
         },

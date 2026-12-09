@@ -30,13 +30,13 @@ impl Sim {
         std::fs::create_dir_all(&base).unwrap();
         Self {
             base,
-            secret: AgeIdentity::generate().await.unwrap().to_secret_string(),
+            secret: AgeIdentity::generate().to_secret_string(),
         }
     }
 
     /// The shared identity (a fresh instance per call — `Engine` takes it by value).
     pub async fn identity(&self) -> AgeIdentity {
-        AgeIdentity::from_secret_string(&self.secret).await.unwrap()
+        AgeIdentity::from_secret_string(&self.secret).unwrap()
     }
 
     /// Spawn `name`'s node at `base/{name}/data` with a fresh key.
@@ -208,12 +208,19 @@ pub async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
 /// Tick every peer, then check `cond`; repeat every 500ms up to ~30s.
 /// The production tick path is the only mutation, as everywhere.
 pub async fn converge(peers: &mut [&mut Peer], mut cond: impl FnMut() -> bool) -> bool {
-    for _ in 0..60 {
+    for i in 0..60 {
         for p in peers.iter_mut() {
             p.engine.tick_once().await;
         }
         if cond() {
             return true;
+        }
+        // Mirror Engine::run's periodic resync tick so a missed live sync
+        // (e.g. after a peer restarts on a new port) recovers instead of flaking.
+        if i % 4 == 3 {
+            for p in peers.iter() {
+                let _ = p.engine.resync().await;
+            }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
