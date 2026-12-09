@@ -207,12 +207,13 @@ transit over a relay — is unacceptable. age is the right choice: modern, FOSS,
 trusted, already idiomatic in this user's ecosystem (sops-nix etc.).
 
 **Post-quantum:** ssync uses **post-quantum hybrid keys by default** (ML-KEM-768 + X25519),
-native in `age` >= 1.3 via `age-keygen -pq` (recipients `age1pq1…`). Hybrid means data stays
-safe if *either* primitive breaks — if ML-KEM (young) has a bug, X25519 still protects it; if
-a quantum computer breaks X25519, ML-KEM still protects it. PQ-only is deliberately **not**
-used: age offers no such mode, and it would discard the classical fallback. Because the Rust
-`age` crate is X25519-only, `ssync-crypto` shells out to the `age` CLI to get native hybrid;
-the in-process crate backend is kept disabled (feature `rust-age`) for when it gains ML-KEM.
+native in `age` 0.13+ (recipients `age1pq1…`, compatible with `age` CLI >= 1.3 `age-keygen -pq`).
+Hybrid means data stays safe if *either* primitive breaks — if ML-KEM (young) has a bug,
+X25519 still protects it; if a quantum computer breaks X25519, ML-KEM still protects it.
+PQ-only is deliberately **not** used: age offers no such mode, and it would discard the
+classical fallback. `ssync-crypto` uses the in-process Rust `age` crate directly (issue #16),
+removing the external `age` CLI runtime dependency while keeping classical `age1…` keys
+supported for decryption and encryption.
 
 **Key management:** **Per-machine age keypairs with multi-recipient encryption.** Each
 machine holds its own private key and encrypts to every peer's recipient (its own is

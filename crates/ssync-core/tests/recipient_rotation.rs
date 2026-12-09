@@ -25,8 +25,8 @@ async fn winner_of(node: &Node, key: &str) -> Option<Hash> {
 #[tokio::test]
 async fn recipient_change_republishes_unchanged_sessions() {
     let sim = Sim::new("rotation-recipients").await;
-    let id_a = AgeIdentity::generate().await.unwrap();
-    let id_b = AgeIdentity::generate().await.unwrap();
+    let id_a = AgeIdentity::generate();
+    let id_b = AgeIdentity::generate();
 
     let rel = "--home-simon-Projects-demo--/2026-05-23T06-55-21-771Z_019e539d-f6ab-71ac-be20-d3ae2b23ea4a.jsonl";
     let contents = b"{\"type\":\"session\",\"version\":3}\n{\"msg\":\"unchanged\"}\n";
@@ -42,10 +42,7 @@ async fn recipient_change_republishes_unchanged_sessions() {
     observer.join(ticket).await.unwrap();
 
     // run 1: encrypts to {A} only, persists state (and with it the set).
-    let ident1 = AgeIdentity::from_secret_string(&id_a.to_secret_string())
-        .await
-        .unwrap();
-    let mut peer = sim.pi_peer_as("a", "pi", ident1, node_a);
+    let mut peer = sim.pi_peer_as("a", "pi", id_a.clone(), node_a);
     peer.write(rel, contents);
     peer.persist();
     peer.tick().await;
@@ -71,9 +68,7 @@ async fn recipient_change_republishes_unchanged_sessions() {
         .sync_with(vec![observer.endpoint_addr()])
         .await
         .unwrap();
-    let mut ident2 = AgeIdentity::from_secret_string(&id_a.to_secret_string())
-        .await
-        .unwrap();
+    let mut ident2 = id_a;
     ident2.add_recipients([id_b.recipient_string()]);
     let mut peer2 = sim.pi_peer_as("a", "pi", ident2, node_a2);
     peer2.persist();
@@ -99,12 +94,7 @@ async fn recipient_change_republishes_unchanged_sessions() {
     let mut plain = None;
     for _ in 0..60 {
         if let Ok(ciphertext) = observer.get_blob(h2).await {
-            plain = AgeIdentity::from_secret_string(&id_b.to_secret_string())
-                .await
-                .unwrap()
-                .decrypt(&ciphertext)
-                .await
-                .ok();
+            plain = id_b.decrypt(&ciphertext).ok();
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;

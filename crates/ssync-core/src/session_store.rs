@@ -72,7 +72,7 @@ impl<'a> SessionStore<'a> {
     /// write path: [`Node::publish`] holds the blob behind a temp tag until
     /// the index entry that protects it from GC exists.
     pub(crate) async fn publish(&self, key: &str, plaintext: &[u8]) -> Result<Hash> {
-        let ciphertext = self.identity.encrypt(plaintext).await?;
+        let ciphertext = self.identity.encrypt(plaintext)?;
         self.node.publish(key.to_string(), ciphertext).await
     }
 
@@ -87,7 +87,7 @@ impl<'a> SessionStore<'a> {
         }
         let ciphertext = self.node.get_blob(hash).await.ok()?;
         self.failures.attempt();
-        match self.identity.decrypt(&ciphertext).await {
+        match self.identity.decrypt(&ciphertext) {
             Ok(plaintext) => Some(plaintext),
             Err(error) => {
                 self.failures.record(hash, &error);
@@ -104,7 +104,7 @@ impl<'a> SessionStore<'a> {
         }
         let ciphertext = self.node.blob(hash).await?;
         self.failures.attempt();
-        match self.identity.decrypt(&ciphertext).await {
+        match self.identity.decrypt(&ciphertext) {
             Ok(plaintext) => Ok(plaintext),
             Err(error) => {
                 self.failures.record(hash, &error);

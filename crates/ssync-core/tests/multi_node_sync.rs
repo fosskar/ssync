@@ -52,9 +52,9 @@ async fn per_machine_identities_reach_a_third_machine() {
     // one from C must land on A and B.
     let sim = Sim::new("threenode").await;
     let mut ids = vec![
-        AgeIdentity::generate().await.unwrap(),
-        AgeIdentity::generate().await.unwrap(),
-        AgeIdentity::generate().await.unwrap(),
+        AgeIdentity::generate(),
+        AgeIdentity::generate(),
+        AgeIdentity::generate(),
     ];
     let recipients: Vec<String> = ids.iter().map(AgeIdentity::recipient_string).collect();
     for id in &mut ids {

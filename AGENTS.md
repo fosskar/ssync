@@ -29,7 +29,7 @@ Impure shell around pure decision cores:
   wire-key ↔ local-path translation, path-map resolution, freeze verdicts, and contained
   read/write/delete. Engine never touches adapters or filesystem policy directly; tests cover
   the interface without iroh.
-- Import path: file → age-encrypt (subprocess) → `Node::publish` (blob + index entry keyed
+- Import path: file → age-encrypt (in-process) → `Node::publish` (blob + index entry keyed
   `{agent}/{relative_path}`; the ONLY write path — temp-tag prevents the GC race).
 - Export path: index entry → `Node::blob` (local miss → bounded fetch from peers behind
   the net seam; iroh-docs never retries a missed download, upstream iroh-docs#88) →
@@ -72,7 +72,8 @@ Impure shell around pure decision cores:
   their own submodules.
 - `crates/ssync-net/` — iroh endpoint/router/docs/blobs/gossip setup, `Node`,
   `IndexRecord` (the only place winner selection happens), blob GC.
-- `crates/ssync-crypto/` — `AgeIdentity`: PQ-hybrid keys via the `age`/`age-keygen` CLI.
+- `crates/ssync-crypto/` — `AgeIdentity`: in-process PQ-hybrid (`age1pq1…`) and classical
+  keys via the `age` crate (0.13+).
 - `crates/ssync-adapters/` — `Adapter` trait + `adapter_for` factory. New agent = one
   `impl Adapter` + one `adapter_for` arm (`"pi" | "omp"` share `PiAdapter`; claude-code
   and codex have their own impls, newest-wins permanently by policy — DECISIONS §8, #25).
@@ -88,8 +89,8 @@ Impure shell around pure decision cores:
 
 ## Development Commands
 
-direnv (`.envrc` = `use flake`) auto-loads the devshell: locked toolchain + `age` CLI
-(needed by ssync-crypto tests) on PATH. Without direnv, prefix `nix develop -c`.
+direnv (`.envrc` = `use flake`) auto-loads the devshell with the locked toolchain.
+Without direnv, prefix `nix develop -c`.
 
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings   # lint
@@ -126,8 +127,7 @@ flake.lock. CI is nixbot building the flake checks (plus the nixbot effects in
   adds more comment lines than code lines, cut comments; delete redundant comments when
   touching a file.
 - **Secrets:** age identity and CLI-generated keys are written 0600 (`write_secret`), and
-  loading refuses group/world-readable key files; `SecretFile` puts temp key material in
-  `$XDG_RUNTIME_DIR` (tmpfs) and removes it on drop. Never commit keys (`*.key`,
+  loading refuses group/world-readable key files. Never commit keys (`*.key`,
   `age.key`, `node.key` gitignored).
 - **State files** under `data_dir`: `state.toml` (SyncState), `status.toml` (mtime =
   daemon liveness), `node.key`, `namespace`/`ticket`/`remote-ticket`, `blobs/`, `docs/`.
@@ -174,8 +174,6 @@ flake.lock. CI is nixbot building the flake checks (plus the nixbot effects in
   `rust-toolchain` file). Edition 2024.
 - Format with `nix fmt` (treefmt: rustfmt, nixfmt, taplo, deadnix, statix) — not ad-hoc
   `cargo fmt`/nixfmt. A missing formatter/linter belongs in `nix/treefmt.nix`, not ad hoc.
-- `age`/`age-keygen` with PQ support (`-pq`, age ≥1.3) required on PATH at runtime and in
-  tests; the devshell and the nix package wrapper both provide it.
 - Nix conventions: flake tracks nixpkgs-unstable; package/devshell live in `nix/` via
   `callPackage`, not repo root; don't scaffold speculative modules.
 

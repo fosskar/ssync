@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.20.2"
+version = "0.21.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/fosskar/ssync"
@@ -19,6 +19,7 @@ unsafe_code = "forbid"
 
 [workspace.dependencies]
 anyhow = "1"
+age = "0.13"
 iroh = "1.0.1"
 iroh-blobs = { version = "0.103", features = ["fs-store"] }
 iroh-docs = { version = "0.101", features = ["fs-store"] }

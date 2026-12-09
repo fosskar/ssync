@@ -68,7 +68,6 @@ pub(crate) struct UnitFile {
 pub(crate) struct UnitSet {
     pub files: Vec<UnitFile>,
     pub write_paths: Vec<PathBuf>,
-    pub required_executables: Vec<PathBuf>,
     pub activation: Activation,
 }
 
@@ -143,9 +142,6 @@ pub(crate) fn install(
     if let Some(who) = &service_user {
         check_access(&exec, who, 0o5)?;
         check_access(&config_abs, who, 0o4)?;
-        for path in &units.required_executables {
-            check_access(path, who, 0o5)?;
-        }
     }
 
     create_write_paths(&units.write_paths, service_user.as_ref())?;
