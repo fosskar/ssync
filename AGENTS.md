@@ -5,7 +5,7 @@ lives in `docs/DECISIONS.md` (§0–§12) — cite it by section, never restate 
 
 ## Project Overview
 
-ssync syncs AI-agent session files (pi, omp; claude-code and codex newest-wins) between a
+ssync syncs AI-agent session files (pi, omp; omp-blobs, claude-code, and codex newest-wins) between a
 user's machines: leaderless p2p via iroh, age-encrypted at rest, no server to run. Rust
 workspace (edition 2024), single binary + daemon.
 
@@ -22,13 +22,18 @@ Impure shell around pure decision cores:
   60s resync. FS and
   index events funnel into a 400ms-debounced tick; the rescan ticks directly, the
   resync only re-initiates peer sync.
-- Each tick: `local_snapshot` + `index_snapshot` → pure `reconcile()` → `Vec<Action>`
+- Each tick: `Node::index_records()` + `SessionFilesystem::begin_pass(records)` →
+  `PassViews { local, index }` → pure `reconcile()` → `Vec<Action>`
   {Import, WriteFile, DeleteLocal, Tombstone, Merge} → execute → settle into `SyncState`
   (atomic temp+rename to `data_dir/state.toml`).
 - `SessionFilesystem` (ssync-core `session_filesystem.rs`) owns adapters, bounded discovery,
   wire-key ↔ local-path translation, path-map resolution, freeze verdicts, and contained
   read/write/delete. Engine never touches adapters or filesystem policy directly; tests cover
   the interface without iroh.
+- `SessionStore` (ssync-core `session_store.rs`) wraps `AgeIdentity` + `Node` +
+  `DecryptFailures` (suppressing permanently undecryptable blobs) and enforces the split
+  between `local_plaintext` (local-only, required for all-or-skip merge) and
+  `fetch_plaintext` (peer fetch on miss).
 - Import path: file → age-encrypt (in-process) → `Node::publish` (blob + index entry keyed
   `{agent}/{relative_path}`; the ONLY write path — temp-tag prevents the GC race).
 - Export path: index entry → `Node::blob` (local miss → bounded fetch from peers behind
@@ -75,8 +80,9 @@ Impure shell around pure decision cores:
 - `crates/ssync-crypto/` — `AgeIdentity`: in-process PQ-hybrid (`age1pq1…`) and classical
   keys via the `age` crate (0.13+).
 - `crates/ssync-adapters/` — `Adapter` trait + `adapter_for` factory. New agent = one
-  `impl Adapter` + one `adapter_for` arm (`"pi" | "omp"` share `PiAdapter`; claude-code
-  and codex have their own impls, newest-wins permanently by policy — DECISIONS §8, #25).
+  `impl Adapter` + one `adapter_for` arm (`"pi" | "omp"` share `PiAdapter`; `omp-blobs`
+  uses `BlobStoreAdapter`, and `claude-code`/`codex` have their own impls — all newest-wins
+  permanently by policy, DECISIONS §8, #25).
 - `nix/` — package, devshell, treefmt, checks (incl. three NixOS VM tests), NixOS/HM/clan
   modules, nixbot effects.
 - `docs/` — DECISIONS.md, identity.md, pairing.md, setup.md, threat-model.md,
@@ -97,7 +103,7 @@ cargo clippy --workspace --all-targets -- -D warnings   # lint
 cargo test --workspace                                  # tests
 nix fmt                                                 # format (treefmt); verify: nix fmt -- --ci
 nix build .#default                                     # package (→ ./result/bin/ssync; checkPhase runs tests)
-nix flake check                                         # full CI gate (package, formatting, vm-sync, vm-mdns, vm-module)
+nix flake check                                         # full CI gate (package, devshell, formatting, module-contract, vm-sync, vm-mdns, vm-module)
 ```
 
 The nix build serializes tests (`--test-threads=1`; parallel in-process iroh nodes starve
@@ -120,8 +126,8 @@ flake.lock. CI is nixbot building the flake checks (plus the nixbot effects in
   (`set_resync_interval`, `spawn_with_gc`, `disable_auto_download`), not mocks.
 - **Modules:** split by concept — a pure decision core gets its own submodule with its own
   unit tests; no `util`/`helpers` grab-bags.
-- **Naming:** `cmd_*` CLI handlers, `settle_*` state transitions, `*_snapshot` reconcile
-  inputs, `*_of` derived-view lookups.
+- **Naming:** `cmd_*` CLI handlers, `settle_*` state transitions, `*_of` derived-view
+  lookups.
 - **Comments:** *why* not *what*; rustdoc summary first line. Rationale is a pointer, not
   prose: cite `DECISIONS §N` or the upstream issue for non-obvious invariants. If a diff
   adds more comment lines than code lines, cut comments; delete redundant comments when
@@ -150,7 +156,7 @@ flake.lock. CI is nixbot building the flake checks (plus the nixbot effects in
 
 ### VCS
 
-- Colocated jj + git; **use jj**. Remote `origin` = `ssh://git@github.com/fosskar/ssync.git`.
+- Colocated jj + git; **use jj**. Remote `origin` = `git@github.com:fosskar/ssync.git`.
 - **Do not commit or push unless the user explicitly says so.** Stage in the working copy
   and wait for the go-ahead.
 - Commit messages: linux-kernel style, area prefixes (`core:`, `net:`, `nix:`, `cargo:`),
@@ -196,8 +202,8 @@ Layout and patterns:
   where cross-crate or network integration is needed.
 - `crates/ssync-core/tests/multi_node_sync.rs` — the main integration suite: two/three
   in-process nodes through the production `Engine` path. Await convergence by polling
-  (`eventually()`, 500ms steps), never fixed sleeps; drive all mutation through
-  `tick_once()`/`run()`.
+  (`eventually()`/`converge()` in `harness/mod.rs`, 500ms steps), never fixed sleeps; drive
+  all mutation through `tick_once()`/`run()`.
 - `crates/ssync-core/tests/event_flood.rs` — 1500-session deadlock regression.
 - `crates/ssync-core/tests/recipient_rotation.rs` — issue #22 regressions: recipient-set
   change re-publishes every session; namespace rotation drops the stale replica.
@@ -218,7 +224,7 @@ default a synced project must live at the **same absolute path on every machine*
 opt-in `[[path_map]]` bridges differing paths by rewriting exactly the header `cwd` and
 the encoded dir name (DECISIONS §3 amendment, map #42). Derive `PiAdapter` identity from
 the path alone; treat `<encoded-cwd>` as opaque (pi and omp encode differently — the
-path-map encode/decode in `pi.rs` is the sanctioned exception). omp uses the
+path-map `encode_cwd`/header rewrite in `pi.rs` is the sanctioned exception). omp uses the
 same layout at `~/.omp/agent/sessions` and adds a per-session artifact dir
 (`<encoded-cwd>/<ts>_<sessionId>/`: subagent transcripts, `__advisor.jsonl`) whose files
 are part of the session and sync with it (identity from the artifact dir name — DECISIONS

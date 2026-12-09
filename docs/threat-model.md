@@ -63,8 +63,8 @@ What ssync protects, what it exposes, and the assumptions it makes.
 
 ## Post-quantum
 
-ssync uses post-quantum hybrid keys by default: ML-KEM-768 + X25519, native in
-`age` >= 1.3 (`age-keygen -pq`, recipients `age1pq1…`). Your sessions stay
+ssync uses post-quantum hybrid keys by default: ML-KEM-768 + X25519, built in via
+the `age` crate (recipients `age1pq1…`, compatible with `age` CLI >= 1.3). Your sessions stay
 confidential if either primitive is broken (a future quantum computer, or a bug in
 the young ML-KEM). PQ-only is intentionally not used — it would drop the classical
 fallback with no security gain.

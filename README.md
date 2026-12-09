@@ -59,14 +59,14 @@ regardless of which machine you paired through.
 
 The same daemon, three ways to get it:
 
-1. **From source** (no nix required) — a plain Rust workspace. The only runtime
-   dependency is `age`/`age-keygen` ≥ 1.3 (post-quantum support) on `PATH`:
+1. **From source** (no nix required) — a plain Rust workspace with zero runtime
+   binary dependencies (age encryption is built in):
 
    ```bash
    cargo build --release && ./target/release/ssync --help
    ```
 
-   With nix (flakes), the package wraps the `age` dependency for you:
+   Or with nix (flakes):
 
    ```bash
    nix run github:fosskar/ssync -- --help      # try it
@@ -144,7 +144,7 @@ deletion would not propagate (the empty-dir safety guard).
 Sessions often contain secrets (API keys, file contents). ssync encrypts every session at
 rest with age before it ever leaves the machine, so peers and any relay see only ciphertext.
 See [docs/threat-model.md](docs/threat-model.md). Sessions are encrypted with post-quantum hybrid keys by default
-(ML-KEM-768 + X25519, via `age-keygen -pq`). The NixOS module runs the daemon under a strict
+(ML-KEM-768 + X25519, in-process via the `age` crate). The NixOS module runs the daemon under a strict
 systemd sandbox ([docs/DECISIONS.md](docs/DECISIONS.md) §12).
 
 ## License
