@@ -10,7 +10,7 @@
 //! structures: a self-write never echoes because the next snapshot matches the
 //! state we recorded when we made it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -26,12 +26,6 @@ pub struct LocalFile {
     /// Index key: `{agent}/{relative_path}`.
     pub key: String,
     pub stamp: Stamp,
-}
-
-impl LocalFile {
-    fn mtime(&self) -> u64 {
-        self.stamp.0
-    }
 }
 
 /// The winning index entry for a key (newest across all authors); `hash = None`
@@ -76,10 +70,6 @@ pub struct SyncState {
 }
 
 impl SyncState {
-    fn get(&self, key: &str) -> Option<&KeyState> {
-        self.keys.get(key)
-    }
-
     /// The file at `stamp` now matches blob `hash` (published or deduped).
     pub fn settle_import(&mut self, key: &str, stamp: Stamp, hash: Hash) {
         let ks = self.keys.entry(key.to_string()).or_default();
@@ -219,18 +209,20 @@ pub fn reconcile(
     // tombstones are emitted while the whole dir reads as empty.
     let dir_empty = local.is_empty();
 
-    let mut keys: HashSet<&str> = HashSet::new();
-    keys.extend(local_by_key.keys().copied());
-    keys.extend(index.keys().map(String::as_str));
     // deterministic order (helps tests and reproducible logs)
-    let mut keys: Vec<&str> = keys.into_iter().collect();
+    let mut keys: Vec<&str> = local_by_key
+        .keys()
+        .copied()
+        .chain(index.keys().map(String::as_str))
+        .collect();
     keys.sort_unstable();
+    keys.dedup();
 
     let mut actions = Vec::new();
     for key in keys {
         let local = local_by_key.get(key).copied();
         let entry = index.get(key);
-        let ks = state.get(key);
+        let ks = state.keys.get(key);
 
         match (local, entry) {
             (Some(f), Some(e)) => match e.head.hash {
@@ -252,7 +244,7 @@ pub fn reconcile(
                 }
                 None => {
                     // tombstone wins but the file is present locally
-                    if f.mtime() <= e.head.timestamp {
+                    if f.stamp.0 <= e.head.timestamp {
                         actions.push(Action::DeleteLocal {
                             key: key.to_string(),
                         });
@@ -353,16 +345,6 @@ mod tests {
             .collect()
     }
 
-    fn state(pairs: &[(&str, KeyState)]) -> SyncState {
-        SyncState {
-            keys: pairs
-                .iter()
-                .map(|(k, s)| (k.to_string(), s.clone()))
-                .collect(),
-            recipients: None,
-        }
-    }
-
     #[test]
     fn new_local_file_is_imported() {
         let a = reconcile(
@@ -383,19 +365,23 @@ mod tests {
     #[test]
     fn unchanged_settled_file_produces_nothing() {
         let h = hash(b"v1");
-        let st = state(&[(
-            "pi/p/s",
-            KeyState {
-                import_stamp: Some((5, 10)),
-                export_hash: Some(Some(h)),
-            },
-        )]);
+        let mut st = SyncState::default();
+        st.settle_import("pi/p/s", (5, 10), h);
         let a = reconcile(
             &st,
             &[local("pi/p/s", (5, 10))],
             &index(&[("pi/p/s", live(h, 5, 1))]),
         );
-        assert!(a.is_empty(), "settled file must be a no-op, got {a:?}");
+        assert!(a.is_empty(), "settled import must be a no-op, got {a:?}");
+
+        let mut st = SyncState::default();
+        st.settle_write("pi/p/s", h, Some((9, 20)));
+        let a = reconcile(
+            &st,
+            &[local("pi/p/s", (9, 20))],
+            &index(&[("pi/p/s", live(h, 9, 1))]),
+        );
+        assert!(a.is_empty(), "settled write must be a no-op, got {a:?}");
     }
 
     #[test]
@@ -419,13 +405,8 @@ mod tests {
     fn peer_update_writes_over_unchanged_local_file() {
         let h1 = hash(b"v1");
         let h2 = hash(b"v2");
-        let st = state(&[(
-            "pi/p/s",
-            KeyState {
-                import_stamp: Some((5, 10)),
-                export_hash: Some(Some(h1)),
-            },
-        )]);
+        let mut st = SyncState::default();
+        st.settle_write("pi/p/s", h1, Some((5, 10)));
         let a = reconcile(
             &st,
             &[local("pi/p/s", (5, 10))],
@@ -444,22 +425,9 @@ mod tests {
     fn local_deletion_is_tombstoned_when_dir_not_empty() {
         let hk = hash(b"k");
         let ho = hash(b"o");
-        let st = state(&[
-            (
-                "pi/p/k",
-                KeyState {
-                    import_stamp: Some((5, 10)),
-                    export_hash: Some(Some(hk)),
-                },
-            ),
-            (
-                "pi/p/o",
-                KeyState {
-                    import_stamp: Some((5, 10)),
-                    export_hash: Some(Some(ho)),
-                },
-            ),
-        ]);
+        let mut st = SyncState::default();
+        st.settle_import("pi/p/k", (5, 10), hk);
+        st.settle_import("pi/p/o", (5, 10), ho);
         // k vanished; o still present ⇒ dir not empty
         let a = reconcile(
             &st,
@@ -477,13 +445,8 @@ mod tests {
     #[test]
     fn empty_dir_never_tombstones() {
         let hk = hash(b"k");
-        let st = state(&[(
-            "pi/p/k",
-            KeyState {
-                import_stamp: Some((5, 10)),
-                export_hash: Some(Some(hk)),
-            },
-        )]);
+        let mut st = SyncState::default();
+        st.settle_import("pi/p/k", (5, 10), hk);
         // whole dir empty ⇒ suppress deletion propagation
         let a = reconcile(&st, &[], &index(&[("pi/p/k", live(hk, 5, 1))]));
         assert!(a.is_empty(), "empty dir must not wipe peers, got {a:?}");
@@ -524,13 +487,8 @@ mod tests {
 
     #[test]
     fn absent_and_tombstoned_is_a_noop() {
-        let st = state(&[(
-            "pi/p/s",
-            KeyState {
-                import_stamp: None,
-                export_hash: Some(None),
-            },
-        )]);
+        let mut st = SyncState::default();
+        st.settle_delete("pi/p/s");
         let a = reconcile(&st, &[], &index(&[("pi/p/s", tombstone(20))]));
         assert!(a.is_empty(), "already deleted everywhere, got {a:?}");
     }
@@ -538,13 +496,8 @@ mod tests {
     #[test]
     fn divergence_emits_merge() {
         let h = hash(b"winner");
-        let st = state(&[(
-            "pi/p/s",
-            KeyState {
-                import_stamp: Some((5, 10)),
-                export_hash: Some(Some(h)),
-            },
-        )]);
+        let mut st = SyncState::default();
+        st.settle_import("pi/p/s", (5, 10), h);
         // settled file, but two distinct live hashes across authors ⇒ merge
         let a = reconcile(
             &st,
@@ -562,13 +515,8 @@ mod tests {
     #[test]
     fn divergence_without_merge_allowed_emits_no_merge() {
         let h = hash(b"winner");
-        let st = state(&[(
-            "x/p/s",
-            KeyState {
-                import_stamp: Some((5, 10)),
-                export_hash: Some(Some(h)),
-            },
-        )]);
+        let mut st = SyncState::default();
+        st.settle_import("x/p/s", (5, 10), h);
         let entry = IndexEntry {
             merge_allowed: false,
             ..live(h, 5, 2)
@@ -611,65 +559,6 @@ mod tests {
         std::fs::write(&path, "not toml [").unwrap();
         assert!(SyncState::load(&path).keys.is_empty());
         assert!(SyncState::load(&dir.join("missing.toml")).keys.is_empty());
-    }
-
-    // settle_*: an unchanged snapshot must produce no actions (no echo),
-    // while a real peer update still acts.
-
-    #[test]
-    fn settled_import_does_not_echo() {
-        let h = hash(b"v1");
-        let mut st = SyncState::default();
-        st.settle_import("pi/p/s", (5, 10), h);
-        let a = reconcile(
-            &st,
-            &[local("pi/p/s", (5, 10))],
-            &index(&[("pi/p/s", live(h, 5, 1))]),
-        );
-        assert!(a.is_empty(), "self-import echoed: {a:?}");
-    }
-
-    #[test]
-    fn settled_write_does_not_reimport_own_writeback() {
-        let h = hash(b"remote");
-        let mut st = SyncState::default();
-        st.settle_write("pi/p/s", h, Some((9, 20)));
-        let a = reconcile(
-            &st,
-            &[local("pi/p/s", (9, 20))],
-            &index(&[("pi/p/s", live(h, 9, 1))]),
-        );
-        assert!(a.is_empty(), "own write-back echoed as import: {a:?}");
-    }
-
-    #[test]
-    fn settled_write_still_accepts_newer_peer_version() {
-        let h1 = hash(b"v1");
-        let h2 = hash(b"v2");
-        let mut st = SyncState::default();
-        st.settle_write("pi/p/s", h1, Some((9, 20)));
-        let a = reconcile(
-            &st,
-            &[local("pi/p/s", (9, 20))],
-            &index(&[("pi/p/s", live(h2, 12, 1))]),
-        );
-        assert_eq!(
-            a,
-            vec![Action::WriteFile {
-                key: "pi/p/s".into(),
-                hash: h2
-            }]
-        );
-    }
-
-    #[test]
-    fn settled_delete_with_tombstone_winner_is_a_noop() {
-        // a LIVE winner after settle_delete would be a peer recreate —
-        // rematerialising it is then correct.
-        let mut st = SyncState::default();
-        st.settle_delete("pi/p/s");
-        let a = reconcile(&st, &[], &index(&[("pi/p/s", tombstone(20))]));
-        assert!(a.is_empty(), "settled deletion echoed: {a:?}");
     }
 
     #[test]

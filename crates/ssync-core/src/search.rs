@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use ssync_adapters::Adapter;
 
 /// One matching session.
@@ -29,22 +29,10 @@ pub struct Hit {
 /// their session. Errors only on an unknown `--agent`; unreadable files are
 /// skipped (best-effort by design).
 pub fn search(adapters: &[Box<dyn Adapter>], query: &str, agent: Option<&str>) -> Result<Vec<Hit>> {
-    if let Some(agent) = agent
-        && !adapters.iter().any(|a| a.agent() == agent)
-    {
-        bail!("unknown agent {agent:?} (configured: {:?})", {
-            adapters.iter().map(|a| a.agent()).collect::<Vec<_>>()
-        });
-    }
     let needle = query.to_lowercase();
     let mut hits: Vec<Hit> = Vec::new();
-    for adapter in adapters {
-        if agent.is_some_and(|a| a != adapter.agent()) {
-            continue;
-        }
-        for path in
-            crate::session_filesystem::session_files(adapter.session_root(), adapter.as_ref())
-        {
+    for adapter in crate::filter_adapters(adapters, agent)? {
+        for path in crate::session_filesystem::session_files(adapter.session_root(), adapter) {
             let Ok(id) = adapter.identify(&path) else {
                 continue;
             };
@@ -62,8 +50,8 @@ pub fn search(adapters: &[Box<dyn Adapter>], query: &str, agent: Option<&str>) -
                 }
                 continue;
             }
-            let project = leading_header_cwd(adapter.as_ref(), &path)
-                .unwrap_or_else(|| id.project_id.clone());
+            let project =
+                leading_header_cwd(adapter, &path).unwrap_or_else(|| id.project_id.clone());
             hits.push(Hit {
                 agent: id.agent,
                 session_id: id.session_id,

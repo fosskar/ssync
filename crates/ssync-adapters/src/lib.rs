@@ -151,7 +151,8 @@ mod tests {
             let a = adapter_for(agent, root).unwrap();
             assert_eq!(a.agent(), agent);
         }
-        assert!(adapter_for("amp", "/x").is_err(), "amp has no local files");
+        let err = adapter_for("amp", "/x").unwrap_err();
+        assert!(err.to_string().contains("amp"), "amp has no local files");
         assert!(
             adapter_for("opencode", "/x").is_err(),
             "opencode is db-backed"

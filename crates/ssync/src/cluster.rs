@@ -54,7 +54,7 @@ fn insert_cluster_path_on_disk(config_path: &Path, cluster_path: &Path) -> Resul
 /// Create the artifact with this machine as first member and point the config
 /// at it. Generates the age identity and node key if missing.
 pub async fn cmd_init(config_path: &Path, path: Option<PathBuf>) -> Result<()> {
-    let (config, _pre_existed) = load_or_bootstrap_config(config_path)?;
+    let config = load_or_bootstrap_config(config_path)?;
     if let Some(existing) = &config.cluster_path {
         return Err(anyhow!(
             "config already points at cluster file {} — use `ssync cluster add/rm`",
@@ -93,7 +93,7 @@ pub async fn cmd_init(config_path: &Path, path: Option<PathBuf>) -> Result<()> {
 /// Adopt a received cluster file on this machine: copy it to the default
 /// location (0600) and point the config at it.
 pub fn cmd_join(config_path: &Path, file: &Path) -> Result<()> {
-    let (config, _pre_existed) = load_or_bootstrap_config(config_path)?;
+    let config = load_or_bootstrap_config(config_path)?;
     ensure_no_recipients(&config)?;
     let text = std::fs::read_to_string(file)
         .with_context(|| format!("reading cluster file {}", file.display()))?;
@@ -212,7 +212,7 @@ mod tests {
         let mut cluster = ClusterFile::new([7; 32]);
         cluster.add("age1aaa", Some("node-a".into())).unwrap();
         cluster.add("age1bbb", None).unwrap();
-        write_secret(&artifact, &cluster.to_toml().unwrap()).unwrap();
+        write_secret(&artifact, cluster.to_toml().unwrap()).unwrap();
         std::fs::write(
             &config_path,
             format!(
@@ -312,7 +312,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let config_path = dir.join("config.toml");
         let identity = ssync_crypto::AgeIdentity::generate().await.unwrap();
-        write_secret(&dir.join("age.key"), &identity.to_secret_string()).unwrap();
+        write_secret(&dir.join("age.key"), identity.to_secret_string()).unwrap();
         let original = format!(
             "# hand-written config, keep me\nage_identity_path = \"{}\"\ndata_dir = \"{}\"\n# agents to sync\n[[agents]]\nagent = \"pi\"\nsession_dir = \"{}\"\n",
             dir.join("age.key").display(),

@@ -68,7 +68,7 @@ impl SessionPass<'_> {
     }
 
     pub fn replace_records(&mut self, records: Vec<IndexRecord>) {
-        let (records, index) = self.filesystem.project_pass_records(records);
+        let (records, index) = self.filesystem.project_records(records, true);
         self.index = index;
         self.records = records;
     }
@@ -110,6 +110,7 @@ impl SessionPass<'_> {
 }
 
 /// Session discovery, translation, policy, and mutation for one engine.
+#[derive(Default)]
 pub struct SessionFsConfig {
     pub adapters: Vec<Box<dyn Adapter>>,
     pub excludes: HashMap<String, Vec<String>>,
@@ -134,38 +135,19 @@ pub struct SessionFilesystem {
 impl SessionFilesystem {
     #[cfg(test)]
     fn for_tests(adapters: Vec<Box<dyn Adapter>>) -> Self {
-        Self {
-            adapters: adapters.into(),
-            excludes: HashMap::new(),
-            resolver: Resolver::default(),
-            identify_logged: HashSet::new(),
-            incomplete_agents: HashSet::new(),
-            observed: HashMap::new(),
-            operation_logged: HashSet::new(),
-            malformed_index_logged: std::sync::Mutex::new(HashSet::new()),
-        }
+        Self::new(SessionFsConfig {
+            adapters,
+            ..Default::default()
+        })
+        .unwrap()
     }
 
     pub fn new(config: SessionFsConfig) -> Result<Self> {
-        Self::configured(
-            config.adapters,
-            config.excludes,
-            config.path_map,
-            config.canonical_home,
-        )
-    }
-
-    fn configured(
-        adapters: Vec<Box<dyn Adapter>>,
-        excludes: HashMap<String, Vec<String>>,
-        map: PathMap,
-        canonical_home: Option<PathBuf>,
-    ) -> Result<Self> {
-        validate_adapters(&adapters)?;
+        validate_adapters(&config.adapters)?;
         Ok(Self {
-            adapters: adapters.into(),
-            excludes,
-            resolver: Resolver::new(map, canonical_home),
+            adapters: config.adapters.into(),
+            excludes: config.excludes,
+            resolver: Resolver::new(config.path_map, config.canonical_home),
             identify_logged: HashSet::new(),
             incomplete_agents: HashSet::new(),
             observed: HashMap::new(),
@@ -236,13 +218,6 @@ impl SessionFilesystem {
             _watcher: watcher,
             receiver,
         })
-    }
-
-    /// Whether `path` is a session file of the adapter whose root contains it.
-    #[cfg(test)]
-    fn is_session_file(&self, path: &Path) -> bool {
-        self.adapter_of_path(path)
-            .is_some_and(|a| a.is_session_file(path))
     }
 
     /// Decode an index key back to its session-root-relative path (the
@@ -322,20 +297,6 @@ impl SessionFilesystem {
         Some(self.adapters[idx].as_ref())
     }
 
-    /// The adapter whose session root contains `path`.
-    #[cfg(test)]
-    fn adapter_of_path(&self, path: &Path) -> Option<&dyn Adapter> {
-        self.adapter_index_of_path(path)
-            .map(|index| self.adapters[index].as_ref())
-    }
-
-    #[cfg(test)]
-    fn adapter_index_of_path(&self, path: &Path) -> Option<usize> {
-        self.adapters
-            .iter()
-            .position(|adapter| path.starts_with(adapter.session_root()))
-    }
-
     fn key_parts<'a>(&self, key: &'a str) -> Option<(usize, &'a str)> {
         self.adapters
             .iter()
@@ -347,7 +308,7 @@ impl SessionFilesystem {
             })
     }
 
-    pub(crate) fn status_key(&self, bytes: &[u8]) -> Option<String> {
+    fn status_key(&self, bytes: &[u8]) -> Option<String> {
         let key = match std::str::from_utf8(bytes) {
             Ok(key) => key,
             Err(error) => {
@@ -355,7 +316,10 @@ impl SessionFilesystem {
                 return None;
             }
         };
-        if structural_key(key).is_none() {
+        if !key
+            .split_once('/')
+            .is_some_and(|(agent, rel)| !agent.is_empty() && validate_relative(rel).is_ok())
+        {
             self.note_malformed_index(bytes, "invalid path structure");
             return None;
         }
@@ -380,7 +344,7 @@ impl SessionFilesystem {
 
     pub(crate) fn begin_pass(&mut self, records: Vec<IndexRecord>) -> SessionPass<'_> {
         let local = self.snapshot();
-        let (records, index) = self.project_pass_records(records);
+        let (records, index) = self.project_records(records, true);
         SessionPass {
             filesystem: self,
             local,
@@ -396,13 +360,6 @@ impl SessionFilesystem {
         self.project_records(records, false).0
     }
 
-    fn project_pass_records(
-        &self,
-        records: Vec<IndexRecord>,
-    ) -> (Vec<StatusIndexRecord>, HashMap<String, IndexEntry>) {
-        self.project_records(records, true)
-    }
-
     fn project_records(
         &self,
         records: Vec<IndexRecord>,
@@ -416,7 +373,7 @@ impl SessionFilesystem {
                 malformed.insert(record.key);
                 continue;
             };
-            if reconcile && self.key_parts(&key).is_some() && !self.frozen(&key) {
+            if reconcile && !self.frozen(&key) {
                 index.insert(
                     key.clone(),
                     IndexEntry {
@@ -602,23 +559,27 @@ impl SessionFilesystem {
             return Ok(false);
         };
         let dest = contained_destination(adapter.session_root(), &dest)?;
-        if tokio::fs::symlink_metadata(&dest)
-            .await
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        {
-            self.observed.remove(key);
-            return Ok(false);
-        }
-        self.ensure_unchanged(key, &dest)?;
-        let metadata = tokio::fs::symlink_metadata(&dest)
-            .await
-            .with_context(|| format!("reading {}", dest.display()))?;
+        let metadata = match tokio::fs::symlink_metadata(&dest).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.observed.remove(key);
+                return Ok(false);
+            }
+            Err(error) => return Err(error).with_context(|| format!("reading {}", dest.display())),
+        };
         ensure!(
             metadata.file_type().is_file() || metadata.file_type().is_symlink(),
             "{} is not a session file",
             dest.display()
         );
-        let removed = remove_file_if_present(&dest).await?;
+        self.ensure_unchanged(key, &dest)?;
+        let removed = match tokio::fs::remove_file(&dest).await {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err(error).with_context(|| format!("removing {}", dest.display()));
+            }
+        };
         self.observed.remove(key);
         crate::cleanup::remove_empty_parents(&dest, adapter.session_root());
         Ok(removed)
@@ -643,13 +604,6 @@ impl SessionFilesystem {
             ),
         }
         Ok(())
-    }
-}
-async fn remove_file_if_present(path: &Path) -> Result<bool> {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
     }
 }
 fn validate_adapters(adapters: &[Box<dyn Adapter>]) -> Result<()> {
@@ -752,14 +706,6 @@ fn for_each_session_file(
         }
     }
     complete
-}
-
-fn structural_key(key: &str) -> Option<(&str, &str)> {
-    let (agent, relative) = key.split_once('/')?;
-    if agent.is_empty() || validate_relative(relative).is_err() {
-        return None;
-    }
-    Some((agent, relative))
 }
 
 fn validate_relative(rel: &str) -> Result<&Path> {
@@ -913,7 +859,10 @@ mod tests {
         let alias = scratch("invalid-roots-alias").join("sessions");
         symlink(&base, &alias).unwrap();
         let configured = |adapters| {
-            SessionFilesystem::configured(adapters, HashMap::new(), PathMap::default(), None)
+            SessionFilesystem::new(SessionFsConfig {
+                adapters,
+                ..Default::default()
+            })
         };
 
         assert!(
@@ -985,21 +934,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-    }
-
-    #[tokio::test]
-    async fn snapshot_and_write_round_trip_without_map() {
-        let root = scratch("roundtrip");
-        let mut filesystem = pi_filesystem(&root);
-        let rel = "--proj--/2026-05-23T06-55-21-771Z_019e539d-f6ab-71ac-be20-d3ae2b23ea4a.jsonl";
-        let key = format!("pi/{rel}");
-
-        filesystem.write(&key, b"session".to_vec()).await.unwrap();
-        let snapshot = filesystem.snapshot();
-
-        assert_eq!(snapshot.len(), 1);
-        assert_eq!(snapshot[0].key, key);
-        assert_eq!(filesystem.relative_of(&key), Some(rel));
     }
 
     #[test]
@@ -1100,15 +1034,6 @@ mod tests {
         std::fs::write(&path, b"appeared").unwrap();
         assert!(filesystem.write(&key, b"remote".to_vec()).await.is_err());
         assert_eq!(std::fs::read(path).unwrap(), b"appeared");
-    }
-
-    #[tokio::test]
-    async fn remove_file_if_present_treats_not_found_as_success() {
-        let path = scratch("idempotent-remove").join("session.jsonl");
-        assert!(!remove_file_if_present(&path).await.unwrap());
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"session").unwrap();
-        assert!(remove_file_if_present(&path).await.unwrap());
     }
 
     #[test]
@@ -1251,14 +1176,6 @@ mod tests {
         assert!(filesystem.append_only("pi/--proj--/s.jsonl"));
         assert!(!filesystem.append_only("omp-blobs/abc123"));
         assert!(!filesystem.append_only("ghost/x"));
-    }
-
-    #[test]
-    fn is_session_file_requires_an_owning_root() {
-        let root = scratch("owning");
-        let filesystem = pi_filesystem(&root);
-        assert!(filesystem.is_session_file(&root.join("--proj--/s.jsonl")));
-        assert!(!filesystem.is_session_file(Path::new("/elsewhere/--proj--/s.jsonl")));
     }
 
     #[test]
@@ -1445,7 +1362,13 @@ mod tests {
                 & 0o777,
             0o600
         );
-        filesystem.snapshot();
+        let snapshot = filesystem.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].key, key);
+        assert_eq!(
+            filesystem.relative_of(key),
+            Some("--project--/session_id.jsonl")
+        );
         assert!(filesystem.delete(key).await.unwrap());
         assert!(!root.join("--project--").exists());
     }

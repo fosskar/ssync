@@ -45,74 +45,22 @@ async fn session_created_on_a_appears_on_b() {
 }
 
 #[tokio::test]
-async fn per_machine_identities_sync_both_directions() {
-    let sim = Sim::new("permachine").await;
-    let id_a = AgeIdentity::generate().await.unwrap();
-    let id_b = AgeIdentity::generate().await.unwrap();
-
-    // --- node A: own key, B listed as recipient, has a session ---
-    let rel_a = "--home-simon-Projects-demo--/2026-05-23T06-55-21-771Z_019e539d-f6ab-71ac-be20-d3ae2b23ea4b.jsonl";
-    let contents_a = b"{\"type\":\"session\",\"version\":3}\n{\"msg\":\"from A\"}\n";
-
-    let mut node_a = sim.node("a").await;
-    node_a.create_namespace().await.unwrap();
-    let ticket = node_a.share().await.unwrap();
-    let mut ident_a = AgeIdentity::from_secret_string(&id_a.to_secret_string())
-        .await
-        .unwrap();
-    ident_a.add_recipients([id_b.recipient_string()]);
-    let mut peer_a = sim.pi_peer_as("a", "pi", ident_a, node_a);
-    peer_a.write(rel_a, contents_a);
-    peer_a.tick().await;
-
-    // --- node B: own key, A listed as recipient ---
-    let mut node_b = sim.node("b").await;
-    node_b.join(ticket).await.unwrap();
-    let mut ident_b = AgeIdentity::from_secret_string(&id_b.to_secret_string())
-        .await
-        .unwrap();
-    ident_b.add_recipients([id_a.recipient_string()]);
-    let mut peer_b = sim.pi_peer_as("b", "pi", ident_b, node_b);
-
-    // A → B: B decrypts A's blob with its own key.
-    let dest_a = peer_b.path(rel_a);
-    let ok = converge(&mut [&mut peer_b], || file_eq(&dest_a, contents_a)).await;
-    assert!(ok, "A's session did not reach B under per-machine keys");
-
-    // B → A: symmetric direction.
-    let rel_b = "--home-simon-Projects-demo--/2026-05-23T07-00-00-000Z_019e539d-f6ab-71ac-be20-d3ae2b23ea4c.jsonl";
-    let contents_b = b"{\"type\":\"session\",\"version\":3}\n{\"msg\":\"from B\"}\n";
-    peer_b.write(rel_b, contents_b);
-    let dest_b = peer_a.path(rel_b);
-    let ok = converge(&mut [&mut peer_b, &mut peer_a], || {
-        file_eq(&dest_b, contents_b)
-    })
-    .await;
-    assert!(ok, "B's session did not reach A under per-machine keys");
-}
-
-#[tokio::test]
 async fn per_machine_identities_reach_a_third_machine() {
     // recipients are not pairwise: a blob authored on A may reach C via B, so
     // every machine must encrypt to *all* peers. three nodes, full recipient
     // mesh, one shared namespace — a session from A must land on B and C, and
     // one from C must land on A and B.
     let sim = Sim::new("threenode").await;
-    let ids = vec![
+    let mut ids = vec![
         AgeIdentity::generate().await.unwrap(),
         AgeIdentity::generate().await.unwrap(),
         AgeIdentity::generate().await.unwrap(),
     ];
     let recipients: Vec<String> = ids.iter().map(AgeIdentity::recipient_string).collect();
-    let mut identities = Vec::new();
-    for id in &ids {
-        let mut identity = AgeIdentity::from_secret_string(&id.to_secret_string())
-            .await
-            .unwrap();
-        identity.add_recipients(recipients.clone());
-        identities.push(identity);
+    for id in &mut ids {
+        id.add_recipients(recipients.clone());
     }
-    let mut identities = identities.into_iter();
+    let mut identities = ids.into_iter();
 
     let rel_a = "--home-simon-Projects-demo--/2026-05-23T06-55-21-771Z_019e539d-f6ab-71ac-be20-d3ae2b23ea4d.jsonl";
     let contents_a = b"{\"type\":\"session\",\"version\":3}\n{\"msg\":\"from A\"}\n";
@@ -214,15 +162,10 @@ async fn shared_namespace_auto_connects_without_ticket() {
     write_file(&root_a.join(rel), contents);
 
     let dest = root_b.join(rel);
-    let mut ok = false;
-    for _ in 0..80 {
-        if file_eq(&dest, contents) {
-            ok = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    assert!(ok, "session did not sync over the shared namespace");
+    assert!(
+        eventually(|| file_eq(&dest, contents)).await,
+        "session did not sync over the shared namespace"
+    );
 }
 
 #[tokio::test]
@@ -386,18 +329,14 @@ async fn divergent_sessions_merge_and_converge() {
 
     // both files must converge to the lossless union (nothing dropped)
     let want_lines = ["header", "common", "only-on-a", "only-on-b"];
-    let mut ok = false;
-    for _ in 0..80 {
+    let ok = eventually(|| {
         let a = std::fs::read_to_string(root_a.join(rel)).unwrap_or_default();
         let b = std::fs::read_to_string(root_b.join(rel)).unwrap_or_default();
         let a_ok = want_lines.iter().all(|l| a.lines().any(|x| x == *l));
         let b_ok = want_lines.iter().all(|l| b.lines().any(|x| x == *l));
-        if a_ok && b_ok && a == b {
-            ok = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+        a_ok && b_ok && a == b
+    })
+    .await;
     assert!(ok, "divergent sessions did not merge/converge to the union");
 }
 
@@ -882,41 +821,32 @@ async fn path_mapped_machines_converge() {
     let dest_b = root_b
         .join(&local_component)
         .join("2026-05-23T06-55-21-771Z_019e539d-f6ab-71ac-be20-d3ae2b23ea4a.jsonl");
-    let mut ok = false;
-    for _ in 0..60 {
-        peer_b.tick().await;
-        if let Ok(got) = std::fs::read_to_string(&dest_b) {
-            assert!(
-                got.contains(&format!("\"cwd\":\"{}\"", local_cwd.display())),
-                "header must carry B's local path: {got}"
-            );
-            assert!(got.ends_with("{\"msg\":\"from A\"}\n"), "body untouched");
-            ok = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    assert!(ok, "mapped session did not materialize on B");
+    assert!(
+        converge(&mut [&mut peer_b], || dest_b.exists()).await,
+        "mapped session did not materialize on B"
+    );
+    let got = std::fs::read_to_string(&dest_b).unwrap();
+    assert!(
+        got.contains(&format!("\"cwd\":\"{}\"", local_cwd.display())),
+        "header must carry B's local path: {got}"
+    );
+    assert!(got.ends_with("{\"msg\":\"from A\"}\n"), "body untouched");
 
     // B appends locally; A must receive the line with its canonical header
     // intact — proving B republished CANONICAL bytes under the SAME key.
-    let mut appended = std::fs::read_to_string(&dest_b).unwrap();
+    let mut appended = got;
     appended.push_str("{\"msg\":\"from B\"}\n");
     std::fs::write(&dest_b, &appended).unwrap();
     peer_b.tick().await;
 
     let expect_a = format!("{canonical_bytes}{{\"msg\":\"from B\"}}\n");
-    let mut ok = false;
-    for _ in 0..60 {
-        peer_a.tick().await;
-        peer_b.tick().await;
-        if std::fs::read_to_string(&src_a).is_ok_and(|g| g == expect_a) {
-            ok = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    assert!(ok, "B's append did not converge canonically on A");
+    assert!(
+        converge(&mut [&mut peer_a, &mut peer_b], || {
+            file_eq(&src_a, expect_a.as_bytes())
+        })
+        .await,
+        "B's append did not converge canonically on A"
+    );
 
     // wire hygiene: every index key uses the canonical (home-relative) form;
     // B's machine-local path never leaks into the key space.
@@ -944,17 +874,13 @@ async fn path_mapped_machines_converge() {
     let art_b = root_b
         .join(&local_component)
         .join("2026-05-23T06-55-21-771Z_019e539d-f6ab-71ac-be20-d3ae2b23ea4a/__advisor.jsonl");
-    let mut ok = false;
-    for _ in 0..60 {
-        peer_a.tick().await;
-        peer_b.tick().await;
-        if std::fs::read(&art_b).is_ok_and(|g| g == art_bytes) {
-            ok = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    assert!(ok, "artifact did not ride along into B's local project dir");
+    assert!(
+        converge(&mut [&mut peer_a, &mut peer_b], || {
+            file_eq(&art_b, art_bytes)
+        })
+        .await,
+        "artifact did not ride along into B's local project dir"
+    );
 }
 
 /// A path map must not disturb adapters without cwd semantics: omp-blobs

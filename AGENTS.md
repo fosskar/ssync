@@ -72,8 +72,7 @@ Impure shell around pure decision cores:
   their own submodules.
 - `crates/ssync-net/` — iroh endpoint/router/docs/blobs/gossip setup, `Node`,
   `IndexRecord` (the only place winner selection happens), blob GC.
-- `crates/ssync-crypto/` — `AgeIdentity`: PQ-hybrid keys via the `age`/`age-keygen` CLI;
-  Rust `age`-crate backend disabled behind feature `rust-age` until it gains ML-KEM.
+- `crates/ssync-crypto/` — `AgeIdentity`: PQ-hybrid keys via the `age`/`age-keygen` CLI.
 - `crates/ssync-adapters/` — `Adapter` trait + `adapter_for` factory. New agent = one
   `impl Adapter` + one `adapter_for` arm (`"pi" | "omp"` share `PiAdapter`; claude-code
   and codex have their own impls, newest-wins permanently by policy — DECISIONS §8, #25).

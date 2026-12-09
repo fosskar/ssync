@@ -73,21 +73,13 @@ impl Sim {
         canonical_home: Option<PathBuf>,
     ) -> Peer {
         let root = self.root(name);
-        Peer {
-            root: root.clone(),
-            dir: self.base.join(name),
-            engine: Engine::with_filesystem(
-                SessionFilesystem::new(SessionFsConfig {
-                    adapters: vec![Box::new(PiAdapter::new(agent, root))],
-                    excludes,
-                    path_map,
-                    canonical_home,
-                })
-                .unwrap(),
-                self.identity().await,
-                node,
-            ),
-        }
+        self.peer_configured(
+            name,
+            vec![Box::new(PiAdapter::new(agent, root))],
+            (excludes, path_map, canonical_home),
+            self.identity().await,
+            node,
+        )
     }
 
     /// Same, with a per-machine identity (multi-recipient tests).

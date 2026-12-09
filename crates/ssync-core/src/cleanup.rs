@@ -53,24 +53,9 @@ pub fn plan(adapters: &[Box<dyn Adapter>], filter: &Filter) -> Result<Vec<Victim
     if filter.before.is_none() && !filter.unnamed {
         bail!("no selector: pass --keep, --before and/or --unnamed");
     }
-    if let Some(agent) = &filter.agent
-        && !adapters.iter().any(|a| a.agent() == agent)
-    {
-        bail!("unknown agent {agent:?} (configured: {:?})", {
-            adapters.iter().map(|a| a.agent()).collect::<Vec<_>>()
-        });
-    }
     let mut victims = Vec::new();
-    for adapter in adapters {
-        if filter
-            .agent
-            .as_deref()
-            .is_some_and(|a| a != adapter.agent())
-        {
-            continue;
-        }
-        let files =
-            crate::session_filesystem::session_files(adapter.session_root(), adapter.as_ref());
+    for adapter in crate::filter_adapters(adapters, filter.agent.as_deref())? {
+        let files = crate::session_filesystem::session_files(adapter.session_root(), adapter);
         let mut selected = Vec::new();
         for path in &files {
             let old_enough = match filter.before {
