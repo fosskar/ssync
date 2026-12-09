@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, anyhow};
-use ssync_core::Config;
 
 use crate::systemd::{
     self, Activation, RemoveSpec, UnitFile, UnitSet, ensure_unit_safe, hardening,
@@ -26,20 +25,6 @@ pub struct ServiceSpec<'a> {
     pub path: String,
     /// `Some(name)` renders a system unit with `User=`; `None` a user unit.
     pub user: Option<&'a str>,
-}
-
-pub fn validate_spec(spec: &ServiceSpec<'_>) -> Result<()> {
-    let check = ensure_unit_safe;
-    check(&spec.exec.display().to_string(), "binary path")?;
-    check(&spec.config_path.display().to_string(), "config path")?;
-    for p in &spec.read_write_paths {
-        check(&p.display().to_string(), "write path")?;
-    }
-    check(&spec.path, "unit PATH")?;
-    if let Some(u) = &spec.user {
-        check(u, "user name")?;
-    }
-    Ok(())
 }
 
 /// Render the full `ssync.service` unit text for a spec.
@@ -123,18 +108,6 @@ fn daemon_path(search_path: &str) -> Result<(String, Vec<PathBuf>)> {
     Ok((path, bins))
 }
 
-/// Session dirs + data dir: what the sandbox must be able to write. Created
-/// 0700 up front — `ReadWritePaths` requires them to exist at unit start
-/// (same job as the nix modules' tmpfiles rules).
-fn write_paths_of(config: &Config) -> Vec<PathBuf> {
-    config
-        .agents
-        .iter()
-        .map(|a| a.session_dir.clone())
-        .chain([config.data_dir.clone()])
-        .collect()
-}
-
 pub fn cmd_service_install(
     config_path: &Path,
     config_explicit: bool,
@@ -142,15 +115,20 @@ pub fn cmd_service_install(
 ) -> Result<()> {
     let installed = systemd::install(config_path, config_explicit, user, |config, context| {
         let (path, age_bins) = daemon_path(&std::env::var("PATH").context("reading PATH")?)?;
-        let write_paths = write_paths_of(config);
+        ensure_unit_safe(&path, "unit PATH")?;
+        let read_write_paths = config
+            .agents
+            .iter()
+            .map(|a| a.session_dir.clone())
+            .chain([config.data_dir.clone()])
+            .collect();
         let spec = ServiceSpec {
             exec: context.exec,
             config_path: context.config_path,
-            read_write_paths: write_paths,
+            read_write_paths,
             path,
             user: context.user,
         };
-        validate_spec(&spec)?;
         let contents = render_unit(&spec);
         Ok(UnitSet {
             files: vec![UnitFile {
@@ -337,23 +315,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn spec_validation_rejects_unit_hostile_characters() {
-        validate_spec(&spec(None)).unwrap();
-        // systemd splits ReadWritePaths on whitespace
-        let mut s = spec(None);
-        s.read_write_paths[0] = PathBuf::from("/home/al ice/sessions");
-        assert!(validate_spec(&s).is_err());
-        // `%` is a specifier in every interpolated setting
-        let mut s = spec(None);
-        s.exec = Path::new("/opt/%i/ssync");
-        assert!(validate_spec(&s).is_err());
-        // `"` terminates the template's own quoting
-        let mut s = spec(None);
-        s.path = "/opt/\"quoted\":/usr/bin".into();
-        assert!(validate_spec(&s).is_err());
     }
 
     fn scratch(tag: &str) -> PathBuf {

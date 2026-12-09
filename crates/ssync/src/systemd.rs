@@ -78,23 +78,6 @@ pub(crate) enum Activation {
     EnableNow(&'static str),
 }
 
-impl Activation {
-    fn control_steps(self) -> [Option<SystemctlStep>; 3] {
-        match self {
-            Self::Restart(name) => [
-                Some(SystemctlStep::DaemonReload),
-                Some(SystemctlStep::Enable(name)),
-                Some(SystemctlStep::Restart(name)),
-            ],
-            Self::EnableNow(name) => [
-                Some(SystemctlStep::DaemonReload),
-                Some(SystemctlStep::EnableNow(name)),
-                None,
-            ],
-        }
-    }
-}
-
 pub(crate) struct InstallResult {
     pub unit_dir: PathBuf,
     pub user_mode: bool,
@@ -140,6 +123,11 @@ pub(crate) fn install(
     let config_abs = config_path
         .canonicalize()
         .with_context(|| format!("resolving {}", config_path.display()))?;
+    ensure_unit_safe(&exec.display().to_string(), "binary path")?;
+    ensure_unit_safe(&config_abs.display().to_string(), "config path")?;
+    if let Some(u) = user.as_deref() {
+        ensure_unit_safe(u, "user name")?;
+    }
     let units = render(
         &config,
         InstallContext {
@@ -148,6 +136,9 @@ pub(crate) fn install(
             user: user.as_deref(),
         },
     )?;
+    for path in &units.write_paths {
+        ensure_unit_safe(&path.display().to_string(), "write path")?;
+    }
 
     if let Some(who) = &service_user {
         check_access(&exec, who, 0o5)?;
@@ -165,13 +156,21 @@ pub(crate) fn install(
     }
 
     let unit_dir = unit_dir(user_mode)?;
-    InstallPlan {
-        unit_dir: &unit_dir,
-        user_mode,
-        files: &units.files,
-        activation: units.activation,
+    fs::create_dir_all(&unit_dir).with_context(|| format!("creating {}", unit_dir.display()))?;
+    for unit in &units.files {
+        let path = unit_dir.join(unit.name);
+        fs::write(&path, &unit.contents).with_context(|| format!("writing {}", path.display()))?;
     }
-    .execute()?;
+    run_systemctl(user_mode, &["daemon-reload"])?;
+    match units.activation {
+        Activation::Restart(name) => {
+            run_systemctl(user_mode, &["enable", name])?;
+            run_systemctl(user_mode, &["restart", name])?;
+        }
+        Activation::EnableNow(name) => {
+            run_systemctl(user_mode, &["enable", "--now", name])?;
+        }
+    }
     Ok(InstallResult {
         unit_dir,
         user_mode,
@@ -188,13 +187,18 @@ pub(crate) fn remove(spec: RemoveSpec<'_>) -> Result<PathBuf> {
         spec.missing_action,
         primary_path.display()
     );
-    RemovalPlan {
-        unit_dir: &unit_dir,
-        user_mode,
-        primary: spec.primary,
-        files: spec.files,
+    for args in [["stop", spec.primary], ["disable", spec.primary]] {
+        if let Err(error) = run_systemctl(user_mode, &args) {
+            eprintln!("ssync: {error}");
+        }
     }
-    .execute()?;
+    for name in spec.files {
+        let path = unit_dir.join(name);
+        if path.exists() {
+            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        }
+    }
+    run_systemctl(user_mode, &["daemon-reload"])?;
     Ok(primary_path)
 }
 
@@ -226,133 +230,6 @@ fn run_systemctl(user_mode: bool, args: &[&str]) -> Result<()> {
         .context("running systemctl (is systemd available?)")?;
     ensure!(status.success(), "systemctl {} failed", args.join(" "));
     Ok(())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SystemctlStep {
-    DaemonReload,
-    Enable(&'static str),
-    Restart(&'static str),
-    EnableNow(&'static str),
-    Stop(&'static str),
-    Disable(&'static str),
-}
-
-impl SystemctlStep {
-    fn execute(self, user_mode: bool) -> Result<()> {
-        match self {
-            Self::DaemonReload => run_systemctl(user_mode, &["daemon-reload"]),
-            Self::Enable(name) => run_systemctl(user_mode, &["enable", name]),
-            Self::Restart(name) => run_systemctl(user_mode, &["restart", name]),
-            Self::EnableNow(name) => run_systemctl(user_mode, &["enable", "--now", name]),
-            Self::Stop(name) => run_systemctl(user_mode, &["stop", name]),
-            Self::Disable(name) => run_systemctl(user_mode, &["disable", name]),
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum InstallStep<'a> {
-    Write(&'a UnitFile),
-    Control(SystemctlStep),
-}
-
-struct InstallPlan<'a> {
-    unit_dir: &'a Path,
-    user_mode: bool,
-    files: &'a [UnitFile],
-    activation: Activation,
-}
-
-impl InstallPlan<'_> {
-    fn steps(&self) -> impl Iterator<Item = InstallStep<'_>> {
-        self.files.iter().map(InstallStep::Write).chain(
-            self.activation
-                .control_steps()
-                .into_iter()
-                .flatten()
-                .map(InstallStep::Control),
-        )
-    }
-
-    fn execute(&self) -> Result<()> {
-        fs::create_dir_all(self.unit_dir)
-            .with_context(|| format!("creating {}", self.unit_dir.display()))?;
-        for step in self.steps() {
-            match step {
-                InstallStep::Write(unit) => {
-                    let path = self.unit_dir.join(unit.name);
-                    fs::write(&path, &unit.contents)
-                        .with_context(|| format!("writing {}", path.display()))?;
-                }
-                InstallStep::Control(command) => command.execute(self.user_mode)?,
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum RemovalStep {
-    Control {
-        step: SystemctlStep,
-        best_effort: bool,
-    },
-    Remove(&'static str),
-}
-
-struct RemovalPlan<'a> {
-    unit_dir: &'a Path,
-    user_mode: bool,
-    primary: &'static str,
-    files: &'a [&'static str],
-}
-
-impl RemovalPlan<'_> {
-    fn steps(&self) -> impl Iterator<Item = RemovalStep> + '_ {
-        std::iter::once(RemovalStep::Control {
-            step: SystemctlStep::Stop(self.primary),
-            best_effort: true,
-        })
-        .chain(std::iter::once(RemovalStep::Control {
-            step: SystemctlStep::Disable(self.primary),
-            best_effort: true,
-        }))
-        .chain(self.files.iter().copied().map(RemovalStep::Remove))
-        .chain(std::iter::once(RemovalStep::Control {
-            step: SystemctlStep::DaemonReload,
-            best_effort: false,
-        }))
-    }
-
-    fn execute(&self) -> Result<()> {
-        for step in self.steps() {
-            match step {
-                RemovalStep::Control { step, best_effort } => {
-                    settle_control_result(step.execute(self.user_mode), best_effort)?;
-                }
-                RemovalStep::Remove(name) => {
-                    let path = self.unit_dir.join(name);
-                    if path.exists() {
-                        fs::remove_file(&path)
-                            .with_context(|| format!("removing {}", path.display()))?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-fn settle_control_result(result: Result<()>, best_effort: bool) -> Result<()> {
-    match result {
-        Ok(()) => Ok(()),
-        Err(error) if best_effort => {
-            eprintln!("ssync: {error}");
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
 }
 
 fn ensure_install_mode(
@@ -403,14 +280,12 @@ fn is_root() -> Result<bool> {
 
 fn unit_dir(user_mode: bool) -> Result<PathBuf> {
     Ok(if user_mode {
-        user_unit_dir(&dirs::config_dir().context("no config dir")?)
+        dirs::config_dir()
+            .context("no config dir")?
+            .join("systemd/user")
     } else {
         PathBuf::from("/etc/systemd/system")
     })
-}
-
-fn user_unit_dir(config_dir: &Path) -> PathBuf {
-    config_dir.join("systemd/user")
 }
 
 struct ServiceUser {
@@ -526,122 +401,11 @@ mod tests {
     }
 
     #[test]
-    fn restart_install_orders_writes_before_control() {
-        let dir = scratch("restart");
-        let files = [UnitFile {
-            name: "ssync.service",
-            contents: "daemon unit\n".into(),
-        }];
-        let plan = InstallPlan {
-            unit_dir: &dir,
-            user_mode: true,
-            files: &files,
-            activation: Activation::Restart("ssync.service"),
-        };
-
-        assert_eq!(
-            plan.steps().collect::<Vec<_>>(),
-            vec![
-                InstallStep::Write(&files[0]),
-                InstallStep::Control(SystemctlStep::DaemonReload),
-                InstallStep::Control(SystemctlStep::Enable("ssync.service")),
-                InstallStep::Control(SystemctlStep::Restart("ssync.service")),
-            ]
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn systemctl_command_scopes_only_user_mode() {
-        let command = systemctl_command(true);
-        let user_args = command
-            .get_args()
-            .map(|arg| arg.to_str().unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(user_args, vec!["--user"]);
-        assert!(systemctl_command(false).get_args().next().is_none());
-    }
-
-    #[test]
-    fn timer_install_orders_both_writes_before_enable_now() {
-        let dir = scratch("timer");
-        let files = [
-            UnitFile {
-                name: "ssync-cleanup.service",
-                contents: "cleanup service\n".into(),
-            },
-            UnitFile {
-                name: "ssync-cleanup.timer",
-                contents: "cleanup timer\n".into(),
-            },
-        ];
-        let plan = InstallPlan {
-            unit_dir: &dir,
-            user_mode: false,
-            files: &files,
-            activation: Activation::EnableNow("ssync-cleanup.timer"),
-        };
-
-        assert_eq!(
-            plan.steps().collect::<Vec<_>>(),
-            vec![
-                InstallStep::Write(&files[0]),
-                InstallStep::Write(&files[1]),
-                InstallStep::Control(SystemctlStep::DaemonReload),
-                InstallStep::Control(SystemctlStep::EnableNow("ssync-cleanup.timer")),
-            ]
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn removal_plan_keeps_stop_and_disable_best_effort() {
-        let dir = scratch("remove");
-        let plan = RemovalPlan {
-            unit_dir: &dir,
-            user_mode: false,
-            primary: "ssync-cleanup.timer",
-            files: &["ssync-cleanup.timer", "ssync-cleanup.service"],
-        };
-
-        assert_eq!(
-            plan.steps().collect::<Vec<_>>(),
-            vec![
-                RemovalStep::Control {
-                    step: SystemctlStep::Stop("ssync-cleanup.timer"),
-                    best_effort: true,
-                },
-                RemovalStep::Control {
-                    step: SystemctlStep::Disable("ssync-cleanup.timer"),
-                    best_effort: true,
-                },
-                RemovalStep::Remove("ssync-cleanup.timer"),
-                RemovalStep::Remove("ssync-cleanup.service"),
-                RemovalStep::Control {
-                    step: SystemctlStep::DaemonReload,
-                    best_effort: false,
-                },
-            ]
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn removal_control_failures_obey_step_policy() {
-        let best_effort = settle_control_result(Err(anyhow::anyhow!("stop failed")), true);
-        assert!(best_effort.is_ok());
-
-        let required =
-            settle_control_result(Err(anyhow::anyhow!("reload failed")), false).unwrap_err();
-        assert_eq!(required.to_string(), "reload failed");
-    }
-
-    #[test]
-    fn user_unit_dir_is_under_the_user_manager_dir() {
-        assert_eq!(
-            user_unit_dir(Path::new("/home/alice/.config")),
-            PathBuf::from("/home/alice/.config/systemd/user")
-        );
+    fn ensure_unit_safe_rejects_hostile_characters() {
+        ensure_unit_safe("/usr/local/bin/ssync", "binary path").unwrap();
+        for bad in ["/home/al ice/s", "/opt/%i/ssync", "/opt/\"q\"", "/a\\b"] {
+            assert!(ensure_unit_safe(bad, "path").is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -238,25 +238,27 @@ async fn main() -> Result<()> {
         },
         Command::KeygenNode { path } => {
             let bytes = ssync_net::generate_key_bytes();
-            write_secret_bytes(&path, &bytes)?;
+            write_secret(&path, bytes)?;
             println!("{}", ssync_net::node_id_of(&bytes));
             Ok(())
         }
-        Command::KeygenNamespace { path } => {
-            write_secret_bytes(&path, &ssync_net::generate_key_bytes())
-        }
+        Command::KeygenNamespace { path } => write_secret(&path, ssync_net::generate_key_bytes()),
     }
+}
+
+fn adapters_of(config: &Config) -> Result<Vec<Box<dyn ssync_adapters::Adapter>>> {
+    config
+        .agents
+        .iter()
+        .map(|a| adapter_for(&a.agent, &a.session_dir))
+        .collect()
 }
 
 /// Title/project search over the local session files — read-only, never
 /// touches the daemon or the index (issue #18).
 fn cmd_search(config_path: &Path, query: &str, agent: Option<&str>) -> Result<()> {
     let config = Config::load(config_path)?;
-    let adapters = config
-        .agents
-        .iter()
-        .map(|a| adapter_for(&a.agent, &a.session_dir))
-        .collect::<Result<Vec<_>>>()?;
+    let adapters = adapters_of(&config)?;
     let hits = ssync_core::search::search(&adapters, query, agent)?;
     if hits.is_empty() {
         println!("no sessions match {query:?}");
@@ -311,11 +313,7 @@ fn cmd_cleanup(
         (None, None) => None,
         (Some(_), Some(_)) => unreachable!("clap conflicts_with"),
     };
-    let adapters = config
-        .agents
-        .iter()
-        .map(|a| adapter_for(&a.agent, &a.session_dir))
-        .collect::<Result<Vec<_>>>()?;
+    let adapters = adapters_of(&config)?;
     let victims = plan(
         &adapters,
         &Filter {
@@ -361,7 +359,7 @@ fn cmd_cleanup(
 }
 
 async fn cmd_init(config_path: &Path) -> Result<()> {
-    let (config, _pre_existed) = load_or_bootstrap_config(config_path)?;
+    let config = load_or_bootstrap_config(config_path)?;
     let already_had_identity = config.age_identity_path.exists();
     let id = load_or_generate_identity(&config).await?;
     println!("age recipient: {}", id.recipient_string());
@@ -396,7 +394,7 @@ async fn cmd_daemon(config_path: &Path) -> Result<()> {
     // must be given this same key (clan.vars handles either mode).
     if !config.age_identity_path.exists() {
         let id = AgeIdentity::generate().await?;
-        write_secret(&config.age_identity_path, &id.to_secret_string())?;
+        write_secret(&config.age_identity_path, id.to_secret_string())?;
         if config.cluster_path.is_none() {
             if config.recipients.is_empty() {
                 eprintln!(
@@ -494,11 +492,7 @@ async fn cmd_daemon(config_path: &Path) -> Result<()> {
         println!("ssync: dropped stale namespace {ns}");
     }
 
-    let adapters = config
-        .agents
-        .iter()
-        .map(|a| adapter_for(&a.agent, &a.session_dir))
-        .collect::<Result<Vec<_>>>()?;
+    let adapters = adapters_of(&config)?;
     let excludes = config
         .agents
         .iter()
@@ -626,16 +620,15 @@ async fn load_identity(path: &Path) -> Result<AgeIdentity> {
     AgeIdentity::from_secret_string(text.trim()).await
 }
 
-/// Load the config if present, else write built-in defaults; returns whether
-/// the file pre-existed (`ssync cluster init`/`join` need that — F3).
-fn load_or_bootstrap_config(config_path: &Path) -> Result<(Config, bool)> {
+/// Load the config if present, else write built-in defaults.
+fn load_or_bootstrap_config(config_path: &Path) -> Result<Config> {
     if config_path.exists() {
-        Ok((Config::load(config_path)?, true))
+        Config::load(config_path)
     } else {
         let c = Config::defaults()?;
         c.save(config_path)?;
         println!("wrote config {}", config_path.display());
-        Ok((c, false))
+        Ok(c)
     }
 }
 
@@ -645,7 +638,7 @@ async fn load_or_generate_identity(config: &Config) -> Result<AgeIdentity> {
         load_identity(&config.age_identity_path).await
     } else {
         let id = AgeIdentity::generate().await?;
-        write_secret(&config.age_identity_path, &id.to_secret_string())?;
+        write_secret(&config.age_identity_path, id.to_secret_string())?;
         println!(
             "generated age identity {}",
             config.age_identity_path.display()
@@ -663,13 +656,8 @@ fn ensure_no_recipients(config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Write a secret string with `0600` permissions.
-fn write_secret(path: &Path, contents: &str) -> Result<()> {
-    write_secret_bytes(path, contents.as_bytes())
-}
-
-/// Write secret bytes with `0600` permissions.
-fn write_secret_bytes(path: &Path, contents: &[u8]) -> Result<()> {
+/// Write secret bytes or text with `0600` permissions atomically.
+fn write_secret(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -682,7 +670,7 @@ fn write_secret_bytes(path: &Path, contents: &[u8]) -> Result<()> {
         .mode(0o600)
         .open(&tmp)
         .with_context(|| format!("writing {}", tmp.display()))?;
-    file.write_all(contents)
+    file.write_all(contents.as_ref())
         .with_context(|| format!("writing {}", tmp.display()))?;
     drop(file);
     std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
@@ -693,12 +681,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn write_secret_bytes_persists_0600_atomically() {
+    fn write_secret_persists_0600_atomically() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("ssync-secret-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("secret");
-        write_secret_bytes(&path, b"top secret").unwrap();
+        write_secret(&path, b"top secret").unwrap();
         assert!(!path.with_extension("tmp").exists(), "tmp sibling leaked");
         let meta = std::fs::metadata(&path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);

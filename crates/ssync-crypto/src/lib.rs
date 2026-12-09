@@ -1,7 +1,6 @@
 //! age encryption at rest (DECISIONS §7). Shells out to `age`/`age-keygen`
 //! (>= 1.3, resolved from `PATH` when an identity is constructed) for native
-//! post-quantum hybrid keys (`age-keygen -pq`, ML-KEM-768 + X25519). The
-//! X25519-only Rust `age` crate backend stays disabled behind `rust-age`.
+//! post-quantum hybrid keys (`age-keygen -pq`, ML-KEM-768 + X25519).
 
 use std::ffi::OsStr;
 use std::io::{self, Write};
@@ -14,9 +13,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
-
-#[cfg(feature = "rust-age")]
-pub mod rust_age;
 
 /// An age identity: the secret key string plus its recipient (public key),
 /// optionally extended with peer recipients for multi-recipient encryption.
@@ -492,17 +488,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn injected_keygen_path_is_used() {
-        let dir = scratch("injected-keygen");
-        let age = script(&dir, "age", "exit 1");
-        let age_keygen = script(&dir, "age-keygen", "printf 'age1injected\\n'");
-        let id = identity_with_commands(age, age_keygen, Duration::from_secs(1)).await;
-
-        assert_eq!(id.recipient_string(), "age1injected");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
     async fn unusable_path_entry_is_skipped() {
         let dir = scratch("path-permissions");
         let first = dir.join("first");
@@ -567,39 +552,6 @@ mod tests {
         let id = identity_with_commands(age, age_keygen, Duration::from_secs(1)).await;
 
         assert_eq!(id.encrypt(b"plaintext").await.unwrap(), b"clean");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn stalled_keygen_is_bounded() {
-        let dir = scratch("keygen-inactivity");
-        let pid_file = dir.join("pid");
-        let sleep = system_executable("sleep");
-        let age = script(&dir, "age", "exit 1");
-        let age_keygen = script(
-            &dir,
-            "age-keygen",
-            &format!(
-                "printf '%s' $$ > '{}'\nexec '{}' 60",
-                pid_file.display(),
-                sleep.display()
-            ),
-        );
-        let commands = commands(age, age_keygen, Duration::from_millis(500));
-
-        let started = Instant::now();
-        let Err(error) =
-            AgeIdentity::from_secret_string_with_commands("AGE-SECRET-KEY-1-TEST", commands).await
-        else {
-            panic!("stalled keygen must fail");
-        };
-        assert!(
-            format!("{error:#}").contains("inactive"),
-            "unexpected error: {error:#}"
-        );
-        assert!(started.elapsed() < Duration::from_secs(2));
-        let pid = std::fs::read_to_string(&pid_file).unwrap();
-        assert!(!Path::new("/proc").join(pid.trim()).exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

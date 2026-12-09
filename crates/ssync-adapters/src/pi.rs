@@ -245,13 +245,15 @@ fn json_string_span(line: &str, key: &str) -> Option<(usize, usize)> {
 /// Extract `"key":"value"` from one JSON line, handling `\"` escapes.
 /// Best-effort: returns the raw string with simple escapes resolved.
 fn json_string_field(line: &str, key: &str) -> Option<String> {
-    let start = line.find(&format!("\"{key}\":\""))? + key.len() + 4;
-    let rest = &line[start..];
-    let mut out = String::new();
-    let mut chars = rest.chars();
+    let (start, end) = json_string_span(line, key)?;
+    let raw = line.get(start..end)?;
+    if !raw.contains('\\') {
+        return Some(raw.to_string());
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
     while let Some(c) = chars.next() {
         match c {
-            '"' => return Some(out),
             '\\' => match chars.next()? {
                 'n' => out.push('\n'),
                 't' => out.push('\t'),
@@ -260,7 +262,7 @@ fn json_string_field(line: &str, key: &str) -> Option<String> {
             other => out.push(other),
         }
     }
-    None
+    Some(out)
 }
 
 #[cfg(test)]
@@ -372,6 +374,18 @@ mod tests {
         );
         assert!(adapter.is_session_file(&path));
         assert!(adapter.append_only());
+
+        // omp encodes cwds under $HOME as `-<relative-path>`; identity must not care.
+        let omp_root = Path::new("/home/simon/.omp/agent/sessions");
+        let omp = PiAdapter::new("omp", omp_root);
+        let omp_path = omp_root
+            .join("-Projects-ssync")
+            .join("2026-07-02T08-15-00-000Z_019e539d-f6ab-71ac-be20-d3ae2b23ea4a.jsonl");
+        let omp_id = omp.identify(&omp_path).unwrap();
+        assert_eq!(omp_id.agent, "omp");
+        assert_eq!(omp_id.project_id, "-Projects-ssync");
+        assert_eq!(omp_id.session_id, "019e539d-f6ab-71ac-be20-d3ae2b23ea4a");
+        assert!(omp.is_session_file(&omp_path));
     }
 
     #[test]
@@ -418,52 +432,23 @@ mod tests {
     }
 
     #[test]
-    fn identifies_nested_camelcase_artifact() {
+    fn identifies_nested_artifacts() {
         // omp keeps subagent transcripts in a per-session artifact dir nested one
         // level below the main session file: <root>/<enc>/<ts>_<uuid>/<Name>.jsonl.
+        // Identity must come from the artifact DIRECTORY name even when the
+        // filename itself has underscores (`__advisor.jsonl`).
         let root = Path::new("/home/simon/.pi/agent/sessions");
         let adapter = PiAdapter::new("omp", root);
-        let path = root
-            .join("--home-simon-Projects-nixfiles--")
-            .join("2026-05-23T06-55-21-771Z_019e539d-f6ab-71ac-be20-d3ae2b23ea4a")
-            .join("Tests.jsonl");
-
-        let id = adapter.identify(&path).unwrap();
-        assert_eq!(id.agent, "omp");
-        // project_id is the FIRST (encoded-cwd) component, not the artifact dir.
-        assert_eq!(id.project_id, "--home-simon-Projects-nixfiles--");
-        // session_id is the uuid after the last `_` of the artifact DIRECTORY name.
-        assert_eq!(id.session_id, "019e539d-f6ab-71ac-be20-d3ae2b23ea4a");
-        assert_eq!(
-            id.relative_path,
-            Path::new("--home-simon-Projects-nixfiles--")
+        for file in ["Tests.jsonl", "__advisor.jsonl"] {
+            let rel = Path::new("--home-simon-Projects-nixfiles--")
                 .join("2026-05-23T06-55-21-771Z_019e539d-f6ab-71ac-be20-d3ae2b23ea4a")
-                .join("Tests.jsonl")
-        );
-    }
-
-    #[test]
-    fn identifies_nested_advisor_artifact() {
-        // `__advisor.jsonl` has underscores in its own stem; identity must still
-        // come from the artifact DIRECTORY name, never `rsplit_once('_')` on the
-        // filename (which yields session_id "advisor" and the dir as project_id).
-        let root = Path::new("/home/simon/.pi/agent/sessions");
-        let adapter = PiAdapter::new("omp", root);
-        let path = root
-            .join("--home-simon-Projects-nixfiles--")
-            .join("2026-05-23T06-55-21-771Z_019e539d-f6ab-71ac-be20-d3ae2b23ea4a")
-            .join("__advisor.jsonl");
-
-        let id = adapter.identify(&path).unwrap();
-        assert_eq!(id.agent, "omp");
-        assert_eq!(id.project_id, "--home-simon-Projects-nixfiles--");
-        assert_eq!(id.session_id, "019e539d-f6ab-71ac-be20-d3ae2b23ea4a");
-        assert_eq!(
-            id.relative_path,
-            Path::new("--home-simon-Projects-nixfiles--")
-                .join("2026-05-23T06-55-21-771Z_019e539d-f6ab-71ac-be20-d3ae2b23ea4a")
-                .join("__advisor.jsonl")
-        );
+                .join(file);
+            let id = adapter.identify(&root.join(&rel)).unwrap();
+            assert_eq!(id.agent, "omp");
+            assert_eq!(id.project_id, "--home-simon-Projects-nixfiles--");
+            assert_eq!(id.session_id, "019e539d-f6ab-71ac-be20-d3ae2b23ea4a");
+            assert_eq!(id.relative_path, rel);
+        }
     }
 
     #[test]

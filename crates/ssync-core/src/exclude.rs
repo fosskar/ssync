@@ -18,37 +18,20 @@ pub fn is_excluded(patterns: &[String], rel: &str) -> bool {
 /// — sessions nest under per-project dirs, and a project filter must reach
 /// the files below it).
 fn glob_match(pattern: &str, text: &str) -> bool {
-    if !pattern.contains('*') {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap();
+    let Some(last) = parts.next_back() else {
         return pattern == text;
+    };
+    let Some(mut rest) = text.strip_prefix(first).and_then(|s| s.strip_suffix(last)) else {
+        return false;
+    };
+    for mid in parts {
+        let Some(offset) = rest.find(mid) else {
+            return false;
+        };
+        rest = &rest[offset + mid.len()..];
     }
-
-    let anchored_start = !pattern.starts_with('*');
-    let anchored_end = !pattern.ends_with('*');
-    let mut literals = pattern
-        .split('*')
-        .filter(|part| !part.is_empty())
-        .peekable();
-    let mut rest = text;
-    let mut first = true;
-
-    while let Some(literal) = literals.next() {
-        let last = literals.peek().is_none();
-        if first && anchored_start {
-            let Some(tail) = rest.strip_prefix(literal) else {
-                return false;
-            };
-            rest = tail;
-        } else if last && anchored_end {
-            return rest.len() >= literal.len() && rest.ends_with(literal);
-        } else {
-            let Some(offset) = rest.find(literal) else {
-                return false;
-            };
-            rest = &rest[offset + literal.len()..];
-        }
-        first = false;
-    }
-
     true
 }
 

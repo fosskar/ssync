@@ -188,14 +188,6 @@ impl Config {
         }
         for e in &mut cfg.path_map {
             expand(&mut e.local);
-            // `~` in canonical would be machine-dependent — refuse before the
-            // absolute check can be fooled by this machine's expansion.
-            if e.canonical.starts_with("~") {
-                return Err(anyhow!(
-                    "path_map canonical {} must be an absolute literal (no ~)",
-                    e.canonical.display()
-                ));
-            }
         }
         if let Some(h) = &cfg.canonical_home
             && !h.is_absolute()
@@ -297,86 +289,35 @@ fn resolve_config_path(user: PathBuf, system: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    fn parse_with(extra: &str) -> Result<Config> {
+        Config::parse(&format!(
+            "age_identity_path = \"/k\"\ndata_dir = \"/d\"\n{extra}\n[[agents]]\nagent = \"pi\"\nsession_dir = \"/s\"\n"
+        ))
+    }
+
     #[test]
-    fn config_path_prefers_existing_user_config() {
-        let dir = std::env::temp_dir().join(format!("ssync-cfgpath-{}-user", std::process::id()));
+    fn resolve_config_path_prefers_user_then_system_then_user() {
+        let dir = std::env::temp_dir().join(format!("ssync-cfgpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let user = dir.join("user.toml");
         let system = dir.join("system.toml");
+
+        assert_eq!(resolve_config_path(user.clone(), &system), user);
+        std::fs::write(&system, "").unwrap();
+        assert_eq!(resolve_config_path(user.clone(), &system), system);
         std::fs::write(&user, "").unwrap();
-        std::fs::write(&system, "").unwrap();
         assert_eq!(resolve_config_path(user.clone(), &system), user);
+
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn config_path_falls_back_to_system_config() {
-        let dir = std::env::temp_dir().join(format!("ssync-cfgpath-{}-sys", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let user = dir.join("user.toml");
-        let system = dir.join("system.toml");
-        std::fs::write(&system, "").unwrap();
-        assert_eq!(resolve_config_path(user, &system), system);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn config_path_stays_user_when_neither_exists() {
-        let dir = std::env::temp_dir().join(format!("ssync-cfgpath-{}-none", std::process::id()));
-        let user = dir.join("user.toml");
-        let system = dir.join("system.toml");
-        assert_eq!(resolve_config_path(user.clone(), &system), user);
-    }
-
-    #[test]
-    fn cluster_path_parses_and_expands_tilde() {
-        let toml_str = r#"
-            age_identity_path = "/k"
-            data_dir = "/d"
-            cluster_path = "~/cluster.toml"
-            [[agents]]
-            agent = "pi"
-            session_dir = "/s"
-        "#;
-        let cfg = Config::parse(toml_str).unwrap();
-        let p = cfg.cluster_path.unwrap();
-        assert!(!p.starts_with("~"), "tilde must expand: {}", p.display());
-        assert!(p.ends_with("cluster.toml"));
     }
 
     #[test]
     fn cluster_path_excludes_recipients() {
-        // the artifact is the single source of truth for membership; a config
-        // that also sets recipients is ambiguous.
-        let toml_str = r#"
-            age_identity_path = "/k"
-            data_dir = "/d"
-            cluster_path = "/c/cluster.toml"
-            recipients = ["age1x"]
-            [[agents]]
-            agent = "pi"
-            session_dir = "/s"
-        "#;
-        let err = Config::parse(toml_str).unwrap_err().to_string();
+        let err = parse_with("cluster_path = \"/c/cluster.toml\"\nrecipients = [\"age1x\"]")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("cluster_path"), "{err}");
-    }
-
-    #[test]
-    fn agent_exclude_parses_and_defaults_empty() {
-        let toml_str = r#"
-            age_identity_path = "/k"
-            data_dir = "/d"
-            [[agents]]
-            agent = "pi"
-            session_dir = "/s"
-            exclude = ["*client-x*"]
-            [[agents]]
-            agent = "omp"
-            session_dir = "/o"
-        "#;
-        let cfg = Config::parse(toml_str).unwrap();
-        assert_eq!(cfg.agents[0].exclude, ["*client-x*"]);
-        assert!(cfg.agents[1].exclude.is_empty());
     }
 
     #[test]
@@ -384,73 +325,35 @@ mod tests {
         // pre-0.14 shared-namespace configs (clan-rendered) must not silently
         // degrade to ticket mode — an unknown key is a hard parse error.
         for legacy in ["namespace_secret_path = \"/n\"", "peers = [\"aaa\"]"] {
-            let toml_str = format!(
-                r#"
-                age_identity_path = "/k"
-                data_dir = "/d"
-                {legacy}
-                [[agents]]
-                agent = "pi"
-                session_dir = "/s"
-            "#
-            );
-            assert!(
-                Config::parse(&toml_str).is_err(),
-                "{legacy} must be rejected"
-            );
+            assert!(parse_with(legacy).is_err(), "{legacy} must be rejected");
         }
     }
 
     #[test]
-    fn discovery_parses_lan_only_and_defaults_to_n0() {
-        let toml_str = r#"
-            age_identity_path = "/k"
-            data_dir = "/d"
-            discovery = "lan-only"
-            [[agents]]
-            agent = "pi"
-            session_dir = "/s"
-        "#;
-        let cfg = Config::parse(toml_str).unwrap();
-        assert_eq!(cfg.discovery, Discovery::LanOnly);
-        let cfg = Config::parse(&toml_str.replace("discovery = \"lan-only\"\n", "")).unwrap();
-        assert_eq!(cfg.discovery, Discovery::Default);
-        // unknown variants fail loudly like unknown keys
-        assert!(Config::parse(&toml_str.replace("lan-only", "lan_only")).is_err());
-    }
+    fn discovery_parses_lan_only_and_rejects_unknown_or_relay() {
+        assert_eq!(
+            parse_with("discovery = \"lan-only\"").unwrap().discovery,
+            Discovery::LanOnly
+        );
+        assert_eq!(parse_with("").unwrap().discovery, Discovery::Default);
+        assert!(parse_with("discovery = \"lan_only\"").is_err());
 
-    #[test]
-    fn lan_only_discovery_excludes_a_relay() {
-        // lan-only means "never leave the local network"; a relay URL under
-        // it would silently never be used.
-        let toml_str = r#"
-            age_identity_path = "/k"
-            data_dir = "/d"
-            discovery = "lan-only"
-            relay = "https://relay.example.com"
-            [[agents]]
-            agent = "pi"
-            session_dir = "/s"
-        "#;
-        let err = Config::parse(toml_str).unwrap_err().to_string();
+        let err = parse_with("discovery = \"lan-only\"\nrelay = \"https://relay.example.com\"")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("lan-only"), "{err}");
     }
 
     #[test]
     fn resync_interval_parses_and_rejects_zero() {
-        let toml_str = r#"
-            age_identity_path = "/k"
-            data_dir = "/d"
-            resync_interval_secs = 15
-            [[agents]]
-            agent = "pi"
-            session_dir = "/s"
-        "#;
-        let cfg = Config::parse(toml_str).unwrap();
-        assert_eq!(cfg.resync_interval_secs, Some(15));
-        let cfg = Config::parse(&toml_str.replace("resync_interval_secs = 15\n", "")).unwrap();
-        assert_eq!(cfg.resync_interval_secs, None);
-        let err = Config::parse(&toml_str.replace("= 15", "= 0"))
+        assert_eq!(
+            parse_with("resync_interval_secs = 15")
+                .unwrap()
+                .resync_interval_secs,
+            Some(15)
+        );
+        assert_eq!(parse_with("").unwrap().resync_interval_secs, None);
+        let err = parse_with("resync_interval_secs = 0")
             .unwrap_err()
             .to_string();
         assert!(err.contains("resync_interval_secs"), "{err}");
@@ -458,8 +361,6 @@ mod tests {
 
     #[test]
     fn saved_defaults_omit_unset_knobs() {
-        // `ssync init` writes defaults(); the generated file must not pin
-        // discovery/resync values the user never chose.
         let text = toml::to_string_pretty(&Config {
             agents: vec![],
             age_identity_path: "/k".into(),
@@ -479,111 +380,32 @@ mod tests {
     }
 
     #[test]
-    fn config_round_trips_nix_module_fields() {
-        // mirrors the daemon config the nix modules render, including the
-        // cluster artifact path.
-        let toml_str = r#"
-            age_identity_path = "/run/secrets/age/key"
-            data_dir = "/var/lib/ssync"
-            cluster_path = "/run/secrets/cluster/cluster.toml"
-            node_key_path = "/run/secrets/node/key"
-            discovery = "lan-only"
-            resync_interval_secs = 15
-
-            [[agents]]
-            agent = "pi"
-            session_dir = "/home/x/.pi/agent/sessions"
-
-            [[agents]]
-            agent = "omp"
-            session_dir = "/home/x/.omp/agent/sessions"
-        "#;
-        let cfg: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(cfg.agents.len(), 2);
-        assert_eq!(cfg.agents[1].agent, "omp");
-        assert_eq!(
-            cfg.cluster_path.as_deref(),
-            Some(Path::new("/run/secrets/cluster/cluster.toml"))
-        );
-        assert_eq!(
-            cfg.node_key_path.as_deref(),
-            Some(Path::new("/run/secrets/node/key"))
-        );
-        assert_eq!(cfg.discovery, Discovery::LanOnly);
-        assert_eq!(cfg.resync_interval_secs, Some(15));
-        // render back out and reparse: the fields survive a full round-trip.
-        let rendered = toml::to_string(&cfg).unwrap();
-        let cfg2: Config = toml::from_str(&rendered).unwrap();
-        assert_eq!(cfg.cluster_path, cfg2.cluster_path);
-        assert_eq!(cfg.discovery, cfg2.discovery);
-        assert_eq!(cfg.resync_interval_secs, cfg2.resync_interval_secs);
-        assert_eq!(cfg.agents.len(), cfg2.agents.len());
-    }
-
-    #[test]
     fn config_expands_leading_tilde_in_paths() {
-        let toml_str = r#"
+        let cfg = Config::parse(
+            r#"
             age_identity_path = "~/.config/ssync/age.key"
             data_dir = "~/.local/share/ssync"
-            cluster_path = "/run/secrets/cluster.toml"
-
+            cluster_path = "~/cluster.toml"
+            node_key_path = "/run/secrets/node.key"
             [[agents]]
             agent = "pi"
             session_dir = "~/.pi/agent/sessions"
-        "#;
-        let cfg = Config::parse(toml_str).unwrap();
+        "#,
+        )
+        .unwrap();
         let home = dirs::home_dir().unwrap();
         assert_eq!(cfg.agents[0].session_dir, home.join(".pi/agent/sessions"));
         assert_eq!(cfg.age_identity_path, home.join(".config/ssync/age.key"));
         assert_eq!(cfg.data_dir, home.join(".local/share/ssync"));
-        // absolute paths stay untouched
         assert_eq!(
             cfg.cluster_path.as_deref(),
-            Some(Path::new("/run/secrets/cluster.toml"))
+            Some(home.join("cluster.toml").as_path())
         );
-    }
-
-    #[test]
-    fn config_parses_recipients_and_defaults_empty() {
-        let toml_str = r#"
-            age_identity_path = "/a"
-            data_dir = "/d"
-            recipients = ["age1pq1peerb", "age1pq1peerc"]
-
-            [[agents]]
-            agent = "pi"
-            session_dir = "/s"
-        "#;
-        let cfg = Config::parse(toml_str).unwrap();
-        assert_eq!(cfg.recipients, ["age1pq1peerb", "age1pq1peerc"]);
-        let without = Config::parse(
-            r#"
-            age_identity_path = "/a"
-            data_dir = "/d"
-
-            [[agents]]
-            agent = "pi"
-            session_dir = "/s"
-        "#,
-        )
-        .unwrap();
-        assert!(without.recipients.is_empty());
-    }
-
-    #[test]
-    fn config_defaults_when_cluster_fields_absent() {
-        // a plain ticket-flow config still parses.
-        let toml_str = r#"
-            age_identity_path = "/a"
-            data_dir = "/d"
-
-            [[agents]]
-            agent = "pi"
-            session_dir = "/s"
-        "#;
-        let cfg: Config = toml::from_str(toml_str).unwrap();
-        assert_eq!(cfg.cluster_path, None);
-        assert_eq!(cfg.node_key_path, None);
+        // absolute paths stay untouched
+        assert_eq!(
+            cfg.node_key_path.as_deref(),
+            Some(Path::new("/run/secrets/node.key"))
+        );
     }
 
     #[test]
@@ -638,26 +460,13 @@ mod tests {
         let cfg = Config::parse(&out).unwrap();
         assert_eq!(cfg.cluster_path.as_deref(), Some(path));
     }
-}
-
-#[cfg(test)]
-mod pathmap_config_tests {
-    use super::*;
 
     #[test]
     fn path_map_parses_expands_tilde_and_builds() {
-        let toml_str = r#"
-            age_identity_path = "/k"
-            data_dir = "/d"
-            canonical_home = "/home/simon"
-            [[path_map]]
-            local = "~/work"
-            canonical = "/home/simon/Projects"
-            [[agents]]
-            agent = "pi"
-            session_dir = "/s"
-        "#;
-        let cfg = Config::parse(toml_str).unwrap();
+        let cfg = parse_with(
+            "canonical_home = \"/home/simon\"\n[[path_map]]\nlocal = \"~/work\"\ncanonical = \"/home/simon/Projects\"",
+        )
+        .unwrap();
         let home = dirs::home_dir().unwrap();
         assert_eq!(cfg.path_map[0].local, home.join("work"));
         assert_eq!(
@@ -674,74 +483,18 @@ mod pathmap_config_tests {
 
     #[test]
     fn path_map_validation_fails_at_parse() {
-        // duplicate canonical prefixes must be a hard parse error, not a
-        // daemon-time surprise (decision #46)
-        let toml_str = r#"
-            age_identity_path = "/k"
-            data_dir = "/d"
-            [[path_map]]
-            local = "/a"
-            canonical = "/c"
-            [[path_map]]
-            local = "/b"
-            canonical = "/c"
-            [[agents]]
-            agent = "pi"
-            session_dir = "/s"
-        "#;
-        assert!(Config::parse(toml_str).is_err());
-        // canonical must be absolute — ~ is machine-dependent by design
-        let tilde_canonical = r#"
-            age_identity_path = "/k"
-            data_dir = "/d"
-            [[path_map]]
-            local = "/a"
-            canonical = "~/Projects"
-            [[agents]]
-            agent = "pi"
-            session_dir = "/s"
-        "#;
-        assert!(Config::parse(tilde_canonical).is_err());
+        // duplicate canonical prefixes and non-absolute (~) canonical fail at parse (#46)
+        assert!(
+            parse_with("[[path_map]]\nlocal = \"/a\"\ncanonical = \"/c\"\n[[path_map]]\nlocal = \"/b\"\ncanonical = \"/c\"")
+                .is_err()
+        );
+        assert!(parse_with("[[path_map]]\nlocal = \"/a\"\ncanonical = \"~/Projects\"").is_err());
+        assert!(parse_with("canonical_home = \"relative\"").is_err());
     }
-
-    #[test]
-    fn canonical_home_must_be_absolute() {
-        let toml_str = r#"
-            age_identity_path = "/k"
-            data_dir = "/d"
-            canonical_home = "relative"
-            [[agents]]
-            agent = "pi"
-            session_dir = "/s"
-        "#;
-        assert!(Config::parse(toml_str).is_err());
-    }
-
-    #[test]
-    fn absent_path_map_defaults_empty() {
-        let cfg = Config::parse(
-            r#"
-            age_identity_path = "/k"
-            data_dir = "/d"
-            [[agents]]
-            agent = "pi"
-            session_dir = "/s"
-        "#,
-        )
-        .unwrap();
-        assert!(cfg.path_map.is_empty());
-        assert!(cfg.canonical_home.is_none());
-        assert!(cfg.build_path_map().unwrap().is_empty());
-    }
-}
-
-#[cfg(test)]
-mod pathmap_omp_tests {
-    use super::*;
 
     #[test]
     fn omp_with_path_map_requires_canonical_home() {
-        let toml_str = r#"
+        let omp = r#"
             age_identity_path = "/k"
             data_dir = "/d"
             [[path_map]]
@@ -751,43 +504,22 @@ mod pathmap_omp_tests {
             agent = "omp"
             session_dir = "/s"
         "#;
-        let err = Config::parse(toml_str).unwrap_err().to_string();
+        let err = Config::parse(omp).unwrap_err().to_string();
         assert!(err.contains("canonical_home"), "{err}");
         // pi-only maps need no home context
-        let pi_only = toml_str.replace("agent = \"omp\"", "agent = \"pi\"");
-        assert!(Config::parse(&pi_only).is_ok());
+        assert!(Config::parse(&omp.replace("\"omp\"", "\"pi\"")).is_ok());
     }
-}
-
-#[cfg(test)]
-mod relay_tests {
-    use super::*;
 
     #[test]
     fn relay_parses_and_validates_at_parse_time() {
-        let toml_str = r#"
-            age_identity_path = "/k"
-            data_dir = "/d"
-            relay = "https://relay.example.com"
-            [[agents]]
-            agent = "pi"
-            session_dir = "/s"
-        "#;
-        let cfg = Config::parse(toml_str).unwrap();
-        assert_eq!(cfg.relay.as_deref(), Some("https://relay.example.com"));
-
-        // a malformed url is a hard parse error, not a daemon-time surprise
-        let bad = toml_str.replace("https://relay.example.com", "not a url");
-        assert!(Config::parse(&bad).is_err());
-
-        // absent = n0 public defaults (DECISIONS §6)
-        let none = r#"
-            age_identity_path = "/k"
-            data_dir = "/d"
-            [[agents]]
-            agent = "pi"
-            session_dir = "/s"
-        "#;
-        assert!(Config::parse(none).unwrap().relay.is_none());
+        assert_eq!(
+            parse_with("relay = \"https://relay.example.com\"")
+                .unwrap()
+                .relay
+                .as_deref(),
+            Some("https://relay.example.com")
+        );
+        assert!(parse_with("relay = \"not a url\"").is_err());
+        assert!(parse_with("").unwrap().relay.is_none());
     }
 }

@@ -288,7 +288,11 @@ impl Engine {
                 let _ = tokio::fs::write(path, text).await;
             }
             if announce {
-                for c in newly_diverged(&self.conflicts_logged, &report.conflicts) {
+                for c in report
+                    .conflicts
+                    .iter()
+                    .filter(|c| !self.conflicts_logged.contains(*c))
+                {
                     eprintln!("ssync: conflict on {c} (both versions kept; newest wins)");
                 }
                 self.conflicts_logged = report.conflicts.into_iter().collect();
@@ -421,24 +425,19 @@ impl Engine {
                         return false;
                     }
                 };
-                let outcome = async {
-                    // Age ciphertext is randomized, so dedup the plaintext unless
-                    // recipient rotation requires fresh encryption.
-                    if !rotation_pending
-                        && let Some(winner) = winner
-                        && store.local_plaintext(*winner).await.as_deref()
-                            == Some(plaintext.as_slice())
-                    {
-                        return Ok(ImportOutcome::Unchanged(*winner));
-                    }
-                    let hash = store.publish(key, &plaintext).await?;
-                    Ok::<_, anyhow::Error>(ImportOutcome::Published(hash))
+                // Age ciphertext is randomized, so dedup the plaintext unless
+                // recipient rotation requires fresh encryption.
+                if !rotation_pending
+                    && let Some(winner) = winner
+                    && store.local_plaintext(*winner).await.as_deref() == Some(plaintext.as_slice())
+                {
+                    state.settle_import(key, *stamp, *winner);
+                    return false;
                 }
-                .await;
-                match outcome {
-                    Ok(outcome) => {
-                        state.settle_import(key, *stamp, outcome.hash());
-                        matches!(outcome, ImportOutcome::Published(_))
+                match store.publish(key, &plaintext).await {
+                    Ok(hash) => {
+                        state.settle_import(key, *stamp, hash);
+                        true
                     }
                     Err(error) => {
                         *import_errors += 1;
@@ -599,33 +598,22 @@ impl Engine {
     }
 }
 
-/// What the file now matches: a fresh blob, or the winner it deduped against.
-#[derive(Debug, Clone, Copy)]
-enum ImportOutcome {
-    Published(Hash),
-    Unchanged(Hash),
-}
-
-impl ImportOutcome {
-    fn hash(self) -> Hash {
-        match self {
-            Self::Published(h) | Self::Unchanged(h) => h,
-        }
+pub(crate) fn filter_adapters<'a>(
+    adapters: &'a [Box<dyn Adapter>],
+    agent: Option<&str>,
+) -> Result<Vec<&'a dyn Adapter>> {
+    if let Some(agent) = agent
+        && !adapters.iter().any(|a| a.agent() == agent)
+    {
+        anyhow::bail!("unknown agent {agent:?} (configured: {:?})", {
+            adapters.iter().map(|a| a.agent()).collect::<Vec<_>>()
+        });
     }
-}
-
-/// Conflicts to announce this pass: those in `current` not yet logged. The
-/// caller replaces its logged set with `current` afterwards, so a conflict
-/// that resolved and re-diverged announces again.
-fn newly_diverged<'a>(
-    logged: &std::collections::HashSet<String>,
-    current: &'a [String],
-) -> Vec<&'a str> {
-    current
+    Ok(adapters
         .iter()
-        .filter(|c| !logged.contains(*c))
-        .map(String::as_str)
-        .collect()
+        .map(Box::as_ref)
+        .filter(|a| agent.is_none_or(|want| a.agent() == want))
+        .collect())
 }
 
 #[cfg(test)]
@@ -901,56 +889,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tick_imports_nested_artifact_file() {
-        // omp stores subagent transcripts in a per-session artifact dir nested
-        // inside the session root: <root>/<enc>/<ts>_<uuid>/<Name>.jsonl. These
-        // depth-3 files must import just like the depth-2 main session file. The
-        // CamelCase name (no underscore) is the case silently skipped today.
-        let base = std::env::temp_dir().join(format!("ssync-core-nested-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let sessions_root = base.join("sessions");
-        let proj = sessions_root.join("--home-simon-Projects-demo--");
-        let sess = "2026-05-23T06-55-21-771Z_019e539d-f6ab-71ac-be20-d3ae2b23ea4a";
-        std::fs::create_dir_all(&proj).unwrap();
-        // main session file (depth 2)
-        std::fs::write(
-            proj.join(format!("{sess}.jsonl")),
-            b"{\"type\":\"session\",\"version\":3}\n",
-        )
-        .unwrap();
-        // nested subagent transcript (depth 3), CamelCase name with no underscore
-        let artifact_dir = proj.join(sess);
-        std::fs::create_dir_all(&artifact_dir).unwrap();
-        std::fs::write(
-            artifact_dir.join("Tests.jsonl"),
-            b"{\"type\":\"session\",\"version\":3}\n{\"agent\":\"Tests\"}\n",
-        )
-        .unwrap();
-
-        let mut node = Node::spawn(&base.join("data"), SecretKey::generate())
-            .await
-            .unwrap();
-        node.create_namespace().await.unwrap();
-        let mut engine = Engine::new(
-            PiAdapter::new("pi", &sessions_root),
-            AgeIdentity::generate().await.unwrap(),
-            node,
-        );
-
-        assert!(engine.tick_once().await, "first tick must import");
-
-        // The nested artifact is indexed under its full relative-path key.
-        let key = "pi/--home-simon-Projects-demo--/2026-05-23T06-55-21-771Z_019e539d-f6ab-71ac-be20-d3ae2b23ea4a/Tests.jsonl";
-        let rec = engine.node.index_record(key).await.unwrap();
-        assert!(
-            rec.is_some(),
-            "depth-3 artifact file must be indexed under {key}"
-        );
-    }
-    #[tokio::test]
     async fn status_counts_sessions_not_files() {
-        // artifact files get their own index keys but are part of their
-        // session (DECISIONS §9): status must count distinct sessions.
+        // artifact files get their own index keys (including CamelCase names
+        // with no underscore) but are part of their session (DECISIONS §9):
+        // status must count distinct sessions.
         let base = std::env::temp_dir().join(format!("ssync-core-count-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let sessions_root = base.join("sessions");
@@ -976,6 +918,16 @@ mod tests {
         );
         assert!(engine.tick_once().await, "tick must import");
 
+        let artifact_key = format!("pi/--p--/{sess}/Tests.jsonl");
+        assert!(
+            engine
+                .node
+                .index_record(&artifact_key)
+                .await
+                .unwrap()
+                .is_some(),
+            "depth-3 artifact file must be indexed under {artifact_key}"
+        );
         let report = engine.status_report().await.unwrap();
         assert_eq!(report.sessions, 1, "3 files, 1 session");
     }
@@ -1133,23 +1085,5 @@ mod tests {
             "settling the fingerprint on a blind pass would skip re-encrypting \
              every key the pass could not see (issue #22)"
         );
-    }
-
-    #[test]
-    fn conflicts_announce_once_and_reannounce_on_return() {
-        let logged = std::collections::HashSet::new();
-        let current = vec!["a".to_string(), "b".to_string()];
-        assert_eq!(newly_diverged(&logged, &current), ["a", "b"]);
-
-        // already-announced conflicts stay quiet
-        let logged: std::collections::HashSet<String> = current.iter().cloned().collect();
-        assert!(newly_diverged(&logged, &current).is_empty());
-        let wider = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        assert_eq!(newly_diverged(&logged, &wider), ["c"]);
-
-        // a conflict that resolved and re-diverged announces again: the caller
-        // replaces its logged set with the current set each announcing pass
-        let logged: std::collections::HashSet<String> = ["a".to_string()].into();
-        assert_eq!(newly_diverged(&logged, &current), ["b"]);
     }
 }

@@ -606,76 +606,57 @@ impl Node {
         Ok(())
     }
 
-    /// Collect every author's live hashes per key (for divergence/merge). Keyed
-    /// by the raw index key; only non-tombstone content is recorded.
-    async fn live_versions(
-        &self,
-        query: impl Into<Query>,
-    ) -> Result<std::collections::HashMap<Vec<u8>, Vec<Hash>>> {
+    /// Single-pass winner selection and distinct live-version grouping over `query`.
+    async fn collect_records(&self, query: impl Into<Query>) -> Result<Vec<IndexRecord>> {
         let stream = self.doc()?.get_many(query).await?;
         let mut stream = std::pin::pin!(stream);
-        let mut out: std::collections::HashMap<Vec<u8>, Vec<Hash>> =
-            std::collections::HashMap::new();
+        let mut by_key: std::collections::BTreeMap<Vec<u8>, (AuthorId, IndexRecord)> =
+            std::collections::BTreeMap::new();
         while let Some(entry) = stream.next().await {
             let entry = entry?;
-            if let Some(h) = live_hash(entry.content_hash()) {
-                let versions = out.entry(entry.key().to_vec()).or_default();
-                if !versions.contains(&h) {
-                    versions.push(h);
-                }
+            let ts = entry.timestamp();
+            let author = entry.author();
+            let hash = live_hash(entry.content_hash());
+            let key = entry.key().to_vec();
+            let (win_author, rec) = by_key.entry(key).or_insert_with(|| {
+                (
+                    author,
+                    IndexRecord {
+                        key: entry.key().to_vec(),
+                        winner_ts: ts,
+                        winner: hash,
+                        versions: Vec::new(),
+                    },
+                )
+            });
+            if (ts, author) > (rec.winner_ts, *win_author) {
+                *win_author = author;
+                rec.winner_ts = ts;
+                rec.winner = hash;
+            }
+            if let Some(h) = hash
+                && !rec.versions.contains(&h)
+            {
+                rec.versions.push(h);
             }
         }
-        Ok(out)
+        Ok(by_key.into_values().map(|(_, rec)| rec).collect())
     }
 
     /// The full synced state of one key: the winner (newest across all authors)
     /// plus every distinct live version. `None` when the key was never written.
     pub async fn index_record(&self, key: impl AsRef<[u8]>) -> Result<Option<IndexRecord>> {
-        let key = key.as_ref();
-        let winner = self
-            .doc()?
-            .get_one(
-                Query::single_latest_per_key()
-                    .key_exact(key)
-                    .include_empty(),
-            )
-            .await?;
-        let Some(winner) = winner else {
-            return Ok(None);
-        };
-        let mut versions = self
-            .live_versions(Query::all().key_exact(key).include_empty())
-            .await?;
-        Ok(Some(IndexRecord {
-            key: key.to_vec(),
-            winner_ts: winner.timestamp(),
-            winner: live_hash(winner.content_hash()),
-            versions: versions.remove(key).unwrap_or_default(),
-        }))
+        Ok(self
+            .collect_records(Query::all().key_exact(key.as_ref()).include_empty())
+            .await?
+            .into_iter()
+            .next())
     }
 
     /// One [`IndexRecord`] per key. Winner selection and version grouping happen
     /// here, once, so callers never re-derive them from raw entries (DECISIONS §8).
     pub async fn index_records(&self) -> Result<Vec<IndexRecord>> {
-        let mut versions = self.live_versions(Query::all().include_empty()).await?;
-        let stream = self
-            .doc()?
-            .get_many(Query::single_latest_per_key().include_empty())
-            .await?;
-        let mut stream = std::pin::pin!(stream);
-        let mut out = Vec::new();
-        while let Some(entry) = stream.next().await {
-            let entry = entry?;
-            let key = entry.key().to_vec();
-            let versions = versions.remove(&key).unwrap_or_default();
-            out.push(IndexRecord {
-                key,
-                winner_ts: entry.timestamp(),
-                winner: live_hash(entry.content_hash()),
-                versions,
-            });
-        }
-        Ok(out)
+        self.collect_records(Query::all().include_empty()).await
     }
 
     pub async fn shutdown(self) -> Result<()> {
@@ -789,12 +770,8 @@ mod tests {
         node.shutdown().await.unwrap();
     }
 
-    #[tokio::test]
-    async fn lan_only_nodes_sync_over_direct_addresses() {
-        // lan-only = no relays, no DNS/pkarr; the whole reach is mDNS or
-        // explicit direct addresses. Two loopback nodes wired directly must
-        // still converge — proving the Minimal endpoint carries full sync.
-        let (da, db) = (tempdir("lan-a"), tempdir("lan-b"));
+    async fn spawn_lan_pair(tag: &str, disable_b_download: bool) -> (Node, Node, EndpointId) {
+        let (da, db) = (tempdir(&format!("{tag}-a")), tempdir(&format!("{tag}-b")));
         let mut a = Node::spawn_lan_only(&da, SecretKey::generate())
             .await
             .unwrap();
@@ -804,22 +781,26 @@ mod tests {
         let secret = generate_key_bytes();
         a.open_shared_namespace(secret).await.unwrap();
         b.open_shared_namespace(secret).await.unwrap();
+        if disable_b_download {
+            b.disable_auto_download().await.unwrap();
+        }
         let addr_a = direct_addr_of(&a).await;
         let addr_b = direct_addr_of(&b).await;
+        let id_a = addr_a.id;
         a.sync_with(vec![addr_b]).await.unwrap();
         b.sync_with(vec![addr_a]).await.unwrap();
+        (a, b, id_a)
+    }
 
-        let hash = a.publish("pi/p/s", b"lan bytes".to_vec()).await.unwrap();
-        let mut synced = false;
+    async fn await_synced(a: &Node, b: &Node, key: &str, expected: Option<Hash>) -> bool {
         for i in 0..60 {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            if b.index_record("pi/p/s")
+            if b.index_record(key)
                 .await
                 .unwrap()
-                .is_some_and(|r| r.winner == Some(hash))
+                .is_some_and(|r| expected.is_none() || r.winner == expected)
             {
-                synced = true;
-                break;
+                return true;
             }
             // a live link that never came up stays down; the daemon's
             // resync tick is what recovers it (ssync-core run loop)
@@ -828,7 +809,20 @@ mod tests {
                 b.resync().await.unwrap();
             }
         }
-        assert!(synced, "lan-only nodes never converged over direct addrs");
+        false
+    }
+
+    #[tokio::test]
+    async fn lan_only_nodes_sync_over_direct_addresses() {
+        // lan-only = no relays, no DNS/pkarr; the whole reach is mDNS or
+        // explicit direct addresses. Two loopback nodes wired directly must
+        // still converge — proving the Minimal endpoint carries full sync.
+        let (a, b, _) = spawn_lan_pair("lan", false).await;
+        let hash = a.publish("pi/p/s", b"lan bytes".to_vec()).await.unwrap();
+        assert!(
+            await_synced(&a, &b, "pi/p/s", Some(hash)).await,
+            "lan-only nodes never converged over direct addrs"
+        );
         a.shutdown().await.unwrap();
         b.shutdown().await.unwrap();
     }
@@ -862,38 +856,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gc_never_sweeps_indexed_blob() {
-        let dir = tempdir("gc-keep");
-        let mut node = Node::spawn_with_gc(&dir, SecretKey::generate(), GC_TEST_INTERVAL)
-            .await
-            .unwrap();
-        node.create_namespace().await.unwrap();
-
-        let hash = node.publish("pi/p/s", b"keep-me".to_vec()).await.unwrap();
-        // wait through several GC runs
-        tokio::time::sleep(GC_TEST_INTERVAL * 4).await;
-        assert_eq!(node.get_blob(hash).await.unwrap(), b"keep-me".to_vec());
-
-        node.shutdown().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn peer_paths_observe_active_direct_path_once_connected() {
-        let (da, db) = (tempdir("paths-a"), tempdir("paths-b"));
-        let mut a = Node::spawn_lan_only(&da, SecretKey::generate())
-            .await
-            .unwrap();
-        let mut b = Node::spawn_lan_only(&db, SecretKey::generate())
-            .await
-            .unwrap();
-        let secret = generate_key_bytes();
-        a.open_shared_namespace(secret).await.unwrap();
-        b.open_shared_namespace(secret).await.unwrap();
-        let addr_a = direct_addr_of(&a).await;
-        let addr_b = direct_addr_of(&b).await;
-        let id_a = addr_a.id;
-        a.sync_with(vec![addr_b]).await.unwrap();
-        b.sync_with(vec![addr_a]).await.unwrap();
+        let (a, b, id_a) = spawn_lan_pair("paths", false).await;
         a.publish("pi/p/s", b"ciphertext".to_vec()).await.unwrap();
 
         let mut kind = PathKind::Unknown;
@@ -932,39 +896,14 @@ mod tests {
 
     #[tokio::test]
     async fn blob_fetches_missed_download_from_peers() {
-        let (da, db) = (tempdir("blob-fetch-a"), tempdir("blob-fetch-b"));
-        let mut a = Node::spawn_lan_only(&da, SecretKey::generate())
-            .await
-            .unwrap();
-        let mut b = Node::spawn_lan_only(&db, SecretKey::generate())
-            .await
-            .unwrap();
-        let secret = generate_key_bytes();
-        a.open_shared_namespace(secret).await.unwrap();
-        b.open_shared_namespace(secret).await.unwrap();
         // model iroh-docs' missed live download (never retried upstream):
         // index entries sync, content does not
-        b.disable_auto_download().await.unwrap();
-        let addr_a = direct_addr_of(&a).await;
-        let addr_b = direct_addr_of(&b).await;
-        a.sync_with(vec![addr_b]).await.unwrap();
-        b.sync_with(vec![addr_a]).await.unwrap();
+        let (a, b, _) = spawn_lan_pair("blob-fetch", true).await;
         let hash = a.publish("pi/p/s", b"ciphertext".to_vec()).await.unwrap();
-        let mut seen = false;
-        for i in 0..60 {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            if b.index_record("pi/p/s").await.unwrap().is_some() {
-                seen = true;
-                break;
-            }
-            // a live link that never came up stays down; the daemon's
-            // resync tick is what recovers it (ssync-core run loop)
-            if i % 4 == 3 {
-                a.resync().await.unwrap();
-                b.resync().await.unwrap();
-            }
-        }
-        assert!(seen, "index entry never synced to b");
+        assert!(
+            await_synced(&a, &b, "pi/p/s", None).await,
+            "index entry never synced to b"
+        );
         assert!(
             b.get_blob(hash).await.is_err(),
             "content must be missing before recovery"

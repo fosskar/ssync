@@ -71,16 +71,8 @@ pub struct TimerSpec<'a> {
 }
 
 pub fn validate_spec(spec: &TimerSpec<'_>) -> Result<()> {
-    ensure_unit_safe(&spec.exec.display().to_string(), "binary path")?;
-    ensure_unit_safe(&spec.config_path.display().to_string(), "config path")?;
     for a in &spec.cleanup_args {
         ensure_unit_safe(a, "cleanup argument")?;
-    }
-    for p in &spec.session_dirs {
-        ensure_unit_safe(&p.display().to_string(), "session dir")?;
-    }
-    if let Some(u) = &spec.user {
-        ensure_unit_safe(u, "user name")?;
     }
     if let Schedule::Calendar(expr) = &spec.schedule {
         // spaces are legal in OnCalendar; only quoting/specifier chars are not
