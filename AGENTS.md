@@ -1,4 +1,4 @@
-# ssync agent playbook
+# ssync
 
 Leaderless peer-to-peer sync of coding-agent session files across a user's machines over iroh, encrypted at rest with `age`.
 
