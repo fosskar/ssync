@@ -1,43 +1,30 @@
 # ![ssync logo](docs/logos/ssync-logo-small.svg) ssync
 
-**Continuous, peer-to-peer sync of coding-agent session files across your own machines.**
+Peer-to-peer sync of coding-agent session files across your machines. Start a session on your desktop, walk away, and resume the same session on your laptop without manual commands or a central server.
 
-Work with an AI coding agent on your desktop, walk away, and resume the _same_ session on
-your laptop — automatically, no manual commands, no server to run.
-
-ssync watches where your agent stores its sessions, keeps them encrypted and in sync across
-all your machines over a direct peer-to-peer connection (via [iroh](https://iroh.computer)),
-and writes incoming sessions back so the agent can `--resume` them anywhere.
+ssync watches where your agent stores sessions, encrypts them with [age](https://github.com/FiloSottile/age), and syncs them directly between peers over [iroh](https://iroh.computer). Incoming sessions are written back so the agent can `--resume` them anywhere.
 
 ## Status
 
-Early. Supports the **pi** and **omp** agents (lossless merge) plus **Claude Code**
-and **Codex** (newest-wins by policy, DECISIONS §8), under active construction. See
-[docs/DECISIONS.md](docs/DECISIONS.md) for the design rationale.
+Early and under active development. Supports **pi** and **omp** (lossless line-union merge) plus **Claude Code** and **Codex** (newest-wins by policy, see [docs/DECISIONS.md](docs/DECISIONS.md) §8).
 
-## What it is / isn't
+## Scope
 
-- ✅ Syncs session **files** across your machines, peer-to-peer, automatically.
-- ✅ Encrypted at rest by default ([age](https://github.com/FiloSottile/age)).
-- ✅ Self-converging: diverged append-only sessions are merged losslessly, and
-  deletions propagate.
-- ✅ No central server, no VPS, no relay you have to run. Internet sync uses iroh's free
-  public discovery + hole-punching (which only ever sees ciphertext).
-- ❌ Not a live "continue a running process on another machine" tool.
-- ❌ Not an agent orchestrator or dashboard (see cctl, ccmanager, etc. for that).
+What ssync does:
+
+- Syncs session files across your machines peer-to-peer, automatically.
+- Encrypts at rest by default with `age` (post-quantum hybrid keys: ML-KEM-768 + X25519).
+- Merges diverged append-only sessions losslessly and propagates deletions.
+- Runs without a central server or VPS. Internet sync uses iroh's public discovery and NAT hole-punching, which see only ciphertext.
+
+What ssync is not:
+
+- Not a live process-migration tool for running sessions.
+- Not an agent orchestrator or dashboard.
 
 ## How it works
 
-Every machine runs the same daemon — there is no hub. Each daemon watches the agent's
-session directory, encrypts changed sessions with age, and publishes them into a shared,
-self-converging index ([iroh-docs](https://github.com/n0-computer/iroh-docs)) with the file
-contents moved as content-addressed blobs ([iroh-blobs](https://github.com/n0-computer/iroh-blobs)).
-Sessions are identified by the agent's own session id, so "the same session" is coherent on
-every machine. Peers connect from a shared cluster file (recommended mode) or a
-one-off pairing ticket (ad-hoc alternative); [clan](https://clan.lol) assembles the
-cluster file automatically (distributing the namespace secret and each machine's
-age recipient and node-id), then sync happens directly via iroh discovery and NAT
-hole-punching.
+Each machine runs the same daemon with no hub. The daemon watches the agent's session directory and encrypts changed sessions with `age`. It publishes metadata into a shared index ([iroh-docs](https://github.com/n0-computer/iroh-docs)) and stores file contents as content-addressed blobs ([iroh-blobs](https://github.com/n0-computer/iroh-blobs)). Sessions are keyed by the agent's own session ID. Peers connect from a shared cluster file (recommended) or an ad-hoc pairing ticket. With [clan](https://clan.lol), the cluster file is assembled automatically from generated per-machine keys and node IDs.
 
 ```mermaid
 flowchart LR
@@ -50,103 +37,68 @@ flowchart LR
     A <--> C
 ```
 
-No hub, no server: the machine-to-machine links are direct p2p sync carrying only
-age ciphertext. Every daemon holds a full replica, adding a machine is just one more
-identical daemon joining the namespace, and the swarm self-meshes via gossip
-regardless of which machine you paired through.
-
 ## Install
 
-The same daemon, three ways to get it:
-
-1. **From source** (no nix required) — a plain Rust workspace with zero runtime
-   binary dependencies (age encryption is built in):
+1. **From source** (Rust workspace, no extra runtime binaries):
 
    ```bash
    cargo build --release && ./target/release/ssync --help
    ```
 
-   Or with nix (flakes):
+   Or with Nix flakes:
 
    ```bash
-   nix run github:fosskar/ssync -- --help      # try it
-   nix profile install github:fosskar/ssync   # imperative install
+   nix run github:fosskar/ssync -- --help
    ```
 
-   Declaratively, add `inputs.ssync.url = "github:fosskar/ssync";` to your flake
-   and use `inputs.ssync.packages.<system>.default` — or better, use a module:
+2. **NixOS or Home Manager module**: add `inputs.ssync.url = "github:fosskar/ssync";` and import `nixosModules.default` or `homeManagerModules.default` to run a hardened systemd service.
+3. **[clan](https://clan.lol) service** (`clan.modules.ssync`): wraps the NixOS module, generates and distributes keys via Clan vars, and assembles the cluster file on each machine from a peer list.
 
-2. **NixOS or home-manager module** (flake input, as above) — the same binary as
-   a hardened systemd service; the module writes the config from nix options,
-   you pair once with a cluster file (recommended) or a one-off ticket.
-3. **[clan](https://clan.lol) service** — wraps the NixOS module and additionally
-   generates and distributes every key via clan.vars, assembling the cluster file
-   on each machine automatically: no tickets, no manual pairing, just a peer list.
-
-Step-by-step instructions for all three: **[docs/setup.md](docs/setup.md)**.
+Full setup instructions: [docs/setup.md](docs/setup.md).
 
 ## Quick start
 
-ssync encrypts with age keys: either one **shared key** on all your machines, or a
-**key per machine** with each peer's recipient listed in the cluster file (enables
-per-device revocation). Each synced project must live at the **same absolute path**
-everywhere (see [docs/identity.md](docs/identity.md)).
+Each synced project must use the same absolute path across machines, or map differing paths via `[[path_map]]` (see [docs/identity.md](docs/identity.md)).
 
-**With [clan](https://clan.lol):** just list the peer machines — the clan service
-generates a per-machine age key (peers encrypt to each other's recipients), a shared
-namespace secret, and each machine's node-id, then assembles the cluster file
-automatically, so peers auto-connect with no manual pairing.
+**With [clan](https://clan.lol):** list the peer machines in your inventory. The service generates per-machine age keys, a shared namespace secret, and node IDs, and connects peers without manual pairing.
 
-**Standalone** (from source / NixOS / home-manager), pair with a cluster file
-(recommended mode):
+**Standalone** (cluster file, recommended):
 
 ```bash
 # machine A
-ssync init          # writes config.toml, generates the age key, prints recipient + node-id
-ssync cluster init  # creates the cluster file, points the config at it
+ssync init          # writes config.toml, generates age key, prints recipient + node-id
+ssync cluster init  # creates cluster.toml and points config.toml at it
 ssync daemon
 
 # machine B
-ssync init          # prints this machine's recipient and node-id
+ssync init          # prints recipient and node-id
 
-# back on machine A: add machine B and redistribute the file
+# machine A: add machine B and copy cluster.toml over a private channel
 ssync cluster add <recipient-from-B> --node-id <node-id-from-B>
-scp ~/.config/ssync/cluster.toml machineB:...   # your secret channel
+scp ~/.config/ssync/cluster.toml machineB:...
 
 # machine B
 ssync cluster join cluster.toml
 ssync daemon
 ```
 
-Full instructions: [docs/setup.md](docs/setup.md). Pairing details: [docs/pairing.md](docs/pairing.md).
+For ad-hoc pairing without a cluster file, run `ssync ticket` on a running daemon and `ssync join '<ticket>'` on the second machine (see [docs/pairing.md](docs/pairing.md)).
 
-**Ad-hoc alternative: tickets.** Without a cluster file, `ssync ticket` on a running
-daemon prints a pairing ticket and `ssync join '<ticket>'` + `ssync daemon` on the other
-machine joins it — tickets carry no recipient list, so either copy one shared age key
-everywhere or maintain each machine's `recipients` by hand (see
-[docs/pairing.md](docs/pairing.md)).
+Day-to-day commands:
 
 ```bash
-ssync status        # namespace, session count, conflicts
-ssync conflicts     # sessions that diverged across machines
-ssync cleanup --keep 3m           # list sessions older than 3 months (dry run)
-ssync cleanup --keep 3m --apply   # delete them; propagates to all peers
+ssync status                      # namespace, session count, conflicts
+ssync conflicts                   # sessions that diverged across machines
+ssync cleanup --keep 3m           # dry-run sessions older than 3 months
+ssync cleanup --keep 3m --apply   # delete and propagate to peers
 ```
 
-`cleanup` selects by session *creation* time (from the filename; mtime is
-meaningless — the engine rewrites files on sync), optionally per agent
-(`--agent pi`), by date (`--before 2026-06-08`), or sessions never given a
-title (`--unnamed`). It refuses to delete an agent's last session, since that
-deletion would not propagate (the empty-dir safety guard).
+`cleanup` filters by session creation time from the filename (because sync rewrites `mtime`), and also supports `--agent`, `--before`, and `--unnamed`. It refuses to delete an agent's last session so empty directories do not suppress propagation.
 
 ## Security
 
-Sessions often contain secrets (API keys, file contents). ssync encrypts every session at
-rest with age before it ever leaves the machine, so peers and any relay see only ciphertext.
-See [docs/threat-model.md](docs/threat-model.md). Sessions are encrypted with post-quantum hybrid keys by default
-(ML-KEM-768 + X25519, in-process via the `age` crate). The NixOS module runs the daemon under a strict
-systemd sandbox ([docs/DECISIONS.md](docs/DECISIONS.md) §12).
+Sessions are encrypted with `age` (ML-KEM-768 + X25519) before leaving the machine, so peers and relays see only ciphertext. The NixOS module runs the daemon under a strict systemd sandbox. See [docs/threat-model.md](docs/threat-model.md) and [docs/DECISIONS.md](docs/DECISIONS.md) §12.
 
 ## License
 
-MIT. See `LICENSE`.
+[MIT](LICENSE)
