@@ -32,7 +32,8 @@ in
 
   onSchedule.update-flake-inputs = {
     when = {
-      hour = 1;
+      dayOfWeek = [ "Fri" ];
+      hour = 11;
       minute = 0;
     };
     # nixbot mounts a pushable clone of the effect's commit at
